@@ -1,0 +1,9 @@
+[model]
+# 填写提供方的完整 Chat Completions URL 和模型 ID。
+url = "https://api.example.com/v1/chat/completions"
+name = "your-model-id"
+# 在启动服务的环境中设置此变量。无需鉴权的服务可删除此项。
+api_key_env = "AGENT_MODEL_API_KEY"
+temperature = 0.2
+max_tokens = 1024
+request_timeout_seconds = 15

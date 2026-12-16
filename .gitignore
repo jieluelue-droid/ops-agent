@@ -1,0 +1,16 @@
+.venv/
+.uv-cache/
+__pycache__/
+.pytest_cache/
+.env
+.run/
+.idea/
+.codegraph/
+.ruff_cache/
+.env.*
+!.env.example
+*.py[cod]
+*.local.toml
+/DATABASE.md
+/tests/
+/docs/superpowers/plans/2026-12-13-personal-agent-p0.md
