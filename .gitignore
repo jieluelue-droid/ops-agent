@@ -13,4 +13,4 @@ __pycache__/
 *.local.toml
 /DATABASE.md
 /tests/
-/docs/superpowers/plans/2026-12-13-personal-agent-p0.md
+/docs/
