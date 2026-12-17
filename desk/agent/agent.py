@@ -13,6 +13,7 @@ from .types import Hooks, Message, State
 class Agent:
     def __init__(self, model, tools, *, instructions="", hooks=None, parallel_tools=False,
                  max_steps=8, max_seconds=20, clock=monotonic):
+        """为这个 Agent 配好模型、工具和运行限制，并创建独立的事件订阅列表。"""
         self.events = Events()
         self.loop = AgentLoop(model, tools, self.events, hooks or Hooks(), parallel_tools,
                               max_steps, max_seconds, clock)
@@ -21,13 +22,16 @@ class Agent:
         self._running: asyncio.Task | None = None
 
     def subscribe(self, listener):
+        """注册一个接收运行进度的函数，返回一个可随时取消订阅的函数。"""
         return self.events.subscribe(listener)
 
     def _idle(self):
+        """检查 Agent 是否空闲。如果已有任务在运行，就拒绝同时启动另一个任务。"""
         if self._running is not None:
             raise RuntimeError("Agent is running, use steer or follow_up")
 
     async def prompt(self, text: str, *, task_id=None, history: list[Message] | None = None) -> State:
+        """用系统指令、传入的历史消息和本次提问开始新任务。已有追问时需先用 resume 回答。"""
         self._idle()
         if self.state and self.state.phase == "waiting_input":
             raise RuntimeError("Use resume to answer the pending question")
@@ -37,13 +41,14 @@ class Agent:
         return await self._run(text)
 
     async def resume(self, text: str) -> State:
+        """把用户的补充信息交给正在等待回答的任务，沿用原来的工具结果和剩余步数。"""
         self._idle()
         if not self.state or self.state.phase != "waiting_input":
             raise RuntimeError("No pending question")
         return await self._run(text)
 
     async def continue_run(self) -> State:
-        """仅重试尚未生成有效响应的模型请求，保留先前的工具结果。"""
+        """在模型请求失败后，沿用最后的用户输入或工具结果重试。任务步数用完后不能重试。"""
         self._idle()
         if not self.state or self.state.phase != "failed" or not self.state.messages:
             raise RuntimeError("No interrupted model request")
@@ -53,22 +58,27 @@ class Agent:
         return await self._run(None)
 
     def _enqueue(self, text, *, follow_up):
+        """运行期间收到新消息时，按用途放进当前任务的补充队列或后续请求队列。"""
         if not self._running or self._running.done() or self.state.phase != "running":
             raise RuntimeError("No active run")
         queue = self.state.follow_ups if follow_up else self.state.steering
         queue.append(text)
 
     def steer(self, text: str):
+        """让模型在下一次推理时参考用户补充的要求。已经开始的工具调用会继续执行。"""
         self._enqueue(text, follow_up=False)
 
     def follow_up(self, text: str):
+        """把新请求排到队尾，等当前问题回答完再处理。"""
         self._enqueue(text, follow_up=True)
 
     def abort(self):
+        """请求取消正在运行的任务。已经完成的外部操作不会撤销。"""
         if self._running and not self._running.done():
             self._running.cancel()
 
     async def _run(self, text):
+        """启动一次执行，处理取消请求，并在结束时通知订阅者。返回的状态副本不受后续执行影响。"""
         state = self.state
         state.phase = "running"
         state.reply = ""

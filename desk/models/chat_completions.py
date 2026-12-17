@@ -12,6 +12,7 @@ from desk.transport.http import apost_json, send_request
 
 
 def parse_call(call):
+    """检查模型返回的工具名称、调用编号和参数，把 JSON 参数解析成工具可以使用的字典。"""
     fn = call["function"]
     args = json.loads(fn["arguments"])
     if (call["type"] != "function" or not isinstance(args, dict)
@@ -34,6 +35,7 @@ class ModelSettings(BaseModel):
 
 
 def load_chat_model(path: Path, *, post=apost_json) -> "ChatModel":
+    """读取 TOML 中的模型配置，按需从环境变量获取 API Key，再创建模型客户端。"""
     with path.open("rb") as file:
         settings = ModelSettings.model_validate(tomllib.load(file).get("model"))
     token = None
@@ -66,6 +68,7 @@ class ChatModel:
         request_timeout_seconds=None,
         post=apost_json,
     ):
+        """保存模型地址、鉴权信息、生成参数和超时设置，供后续每次请求使用。"""
         self.url = url
         self.model = model
         self.headers = {"Authorization": f"Bearer {token}"} if token else {}
@@ -76,9 +79,11 @@ class ChatModel:
         self.post = post
 
     def decide(self, messages, tools, timeout):
+        """供同步代码调用模型并等待结果。异步代码直接使用 await adecide(...)。"""
         return asyncio.run(self.adecide(messages, tools, timeout))
 
     async def adecide(self, messages, tools, timeout):
+        """把消息和工具说明发给模型，解析出文字回答或工具调用。响应不完整时拒绝执行其中的调用。"""
         payload = {"model": self.model, "messages": messages}
         if self.temperature is not None:
             payload["temperature"] = self.temperature

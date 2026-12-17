@@ -26,10 +26,12 @@ ASK = {
 
 
 def error(code):
+    """把错误代码包装成统一的工具失败结果，供模型判断下一步怎么做。"""
     return {"status": "error", "code": code}
 
 
 def assistant_message(batch: ToolCalls) -> Message:
+    """把模型提出的一批工具调用写成一条助手消息，保留调用编号以便匹配返回结果。"""
     return {
         "role": "assistant", "content": batch.content,
         "tool_calls": [
@@ -42,6 +44,7 @@ def assistant_message(batch: ToolCalls) -> Message:
 
 class AgentLoop:
     def __init__(self, model, tools, events, hooks, parallel_tools, max_steps, max_seconds, clock):
+        """选好模型和工具的调用方法，优先使用异步接口，并保存执行时限、步数上限和并行设置。"""
         self.decide = getattr(model, "adecide", None) or model.decide
         self.execute = getattr(tools, "aexecute", None) or tools.execute
         self.tools = tools
@@ -53,12 +56,14 @@ class AgentLoop:
         self.clock = clock
 
     def _remaining(self):
+        """计算本次执行还剩多少秒。如果时间已用完，抛出超时异常。"""
         remaining = self.max_seconds - (self.clock() - self.started)
         if remaining <= 0:
             raise TimeoutError
         return remaining
 
     def _trace(self, state, kind, status, since, tool=None, reason=None):
+        """把当前步骤的状态、耗时和原因写入任务轨迹和应用日志。"""
         event = {
             "task_id": state.task_id, "step": state.step, "kind": kind,
             "status": status, "tool": tool, "reason": reason,
@@ -68,16 +73,19 @@ class AgentLoop:
         logger.info("agent_step", extra={"agent_event": event})
 
     def finish(self, state, phase, reply, reason):
+        """保存任务的最终状态和给用户的回复，并记录任务结束的原因。"""
         state.phase, state.reply = phase, reply
         self._trace(state, "finish", phase, self.started, reason=reason)
 
     async def _append(self, state, message: Message, *, started=False):
+        """把一条完整消息加入任务历史并通知订阅者。流式输出已经发过开始事件时，跳过重复通知。"""
         if not started:
             await self.events.emit(state, "message_start", message=message)
         state.messages.append(message)
         await self.events.emit(state, "message_end", message=message)
 
     async def run(self, state: State, text: str | None):
+        """在规定时间内运行任务。遇到超时、模型报错或其他异常时，记录失败原因并给出提示。"""
         try:
             async with asyncio.timeout(self.max_seconds):
                 await self.events.emit(state, "agent_start")
@@ -91,6 +99,11 @@ class AgentLoop:
             self.finish(state, "failed", "任务执行异常，请稍后重试。", "agent_error")
 
     async def _run_turns(self, state, text):
+        """逐轮调用模型，直到需要用户补充信息、得到回答或用完执行预算。
+
+        内层循环把工具结果和用户中途补充的要求交给模型，供下一轮决策使用。
+        外层循环在当前问题回答完后，按顺序处理用户排队追加的请求。
+        """
         while True:
             while True:
                 if state.step >= self.max_steps:
@@ -128,6 +141,7 @@ class AgentLoop:
             state.problem = ""
 
     async def _decide(self, state):
+        """用历史消息的副本和可用工具请求模型，返回模型的决定以及本轮是否使用了流式输出。"""
         messages = deepcopy(state.messages)
         if self.hooks.transform_context:
             messages = await invoke(self.hooks.transform_context, messages)
@@ -150,6 +164,7 @@ class AgentLoop:
         return decision, streaming
 
     async def _read_stream(self, state, stream):
+        """把模型陆续生成的文字发给订阅者，等输出结束后再取出完整回答或工具调用。"""
         final = None
         async for item in stream:
             if final is not None:
@@ -161,6 +176,11 @@ class AgentLoop:
         return final
 
     async def _tools(self, state, batch, streaming):
+        """处理模型这轮提出的工具调用。
+
+        单独收到有效的追问时暂停任务，等待用户回答。追问和普通工具混在一起时拒绝整批调用。
+        普通工具可以串行或并行执行，结果始终按模型提出调用的顺序写回消息历史。
+        """
         calls = batch.calls
         asking = any(call.name == "ask_user" for call in calls)
         if asking and len(calls) == 1:
@@ -177,7 +197,9 @@ class AgentLoop:
                 return
 
         await self._append(state, assistant_message(batch), started=streaming)
-        if self.parallel_tools and len(calls) > 1:
+        sequential = getattr(self.tools, "requires_sequential", None)
+        if (self.parallel_tools and len(calls) > 1
+                and not (sequential and any(sequential(c.name) for c in calls))):
             try:
                 async with asyncio.TaskGroup() as group:
                     jobs = [group.create_task(self._execute(state, c, asking)) for c in calls]
@@ -194,6 +216,7 @@ class AgentLoop:
             })
 
     async def _execute(self, state, call, asking):
+        """执行一次工具调用，通知订阅者工具何时开始和结束。即使调用被取消，也会记录状态。"""
         started = self.clock()
         info = {"tool": call.name, "call_id": call.id}
         await self.events.emit(state, "tool_execution_start", **info)
@@ -210,6 +233,7 @@ class AgentLoop:
             await self.events.emit(state, "tool_execution_end", **info, status=result["status"])
 
     async def _dispatch(self, state, call):
+        """先检查是否允许调用工具，再执行并处理返回值。工具或回调出错时返回对应的错误代码。"""
         if self.hooks.before_tool_call:
             try:
                 block = await invoke(self.hooks.before_tool_call, call)
@@ -219,7 +243,10 @@ class AgentLoop:
                 return error(block)
         timeout = self._remaining()
         try:
-            result = await invoke_adapter(self.execute, call.name, call.arguments, timeout)
+            if hasattr(self.tools, "aexecute_call"):
+                result = await self.tools.aexecute_call(call, timeout, self._progress(state, call))
+            else:
+                result = await invoke_adapter(self.execute, call.name, call.arguments, timeout)
             if isinstance(result, AsyncIterable):
                 result = await self._read_tool_stream(state, call, result)
         except Exception:
@@ -235,14 +262,24 @@ class AgentLoop:
             return error("tool_error")
         return result
 
+    def _progress(self, state, call):
+        """把进度消息绑定到本次工具调用，避免并行执行时混淆来源。"""
+        async def update(progress):
+            """转发进度给订阅者，模型只接收最终结果。"""
+            await self.events.emit(state, "tool_execution_update", tool=call.name,
+                                   call_id=call.id, update=progress)
+
+        return update
+
     async def _read_tool_stream(self, state, call, stream):
+        """逐条转发工具进度，把带有 status 字段的最后一条消息作为工具的最终结果。"""
         final = None
+        update = self._progress(state, call)
         async for item in stream:
             if final is not None or not isinstance(item, dict):
                 return error("tool_protocol")
             if "status" in item:
                 final = item
             else:
-                await self.events.emit(state, "tool_execution_update", tool=call.name,
-                                       call_id=call.id, update=item)
+                await update(item)
         return final

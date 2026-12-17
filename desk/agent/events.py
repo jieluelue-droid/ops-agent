@@ -25,12 +25,13 @@ class Event:
 
 
 async def invoke(callback, *args):
+    """调用回调函数。如果它返回的是需要等待的结果，就等它完成后再返回。"""
     value = callback(*args)
     return await value if inspect.isawaitable(value) else value
 
 
 async def invoke_adapter(callback, *args):
-    """允许异步适配器直接运行，兼容已有阻塞式适配器。"""
+    """直接调用异步模型或工具，把同步调用放到工作线程，避免其他任务跟着等待。"""
     if inspect.iscoroutinefunction(callback) or inspect.isasyncgenfunction(callback):
         return await invoke(callback, *args)
     return await asyncio.to_thread(callback, *args)
@@ -38,18 +39,22 @@ async def invoke_adapter(callback, *args):
 
 class Events:
     def __init__(self):
+        """创建空列表，用来保存订阅当前 Agent 运行事件的函数。"""
         self.listeners = []
 
     def subscribe(self, callback):
+        """登记接收事件的函数，并返回对应的取消订阅方法。"""
         self.listeners.append(callback)
 
         def unsubscribe():
+            """从订阅列表中移除这次登记的函数。"""
             if callback in self.listeners:
                 self.listeners.remove(callback)
 
         return unsubscribe
 
     async def emit(self, state: State, kind: str, **data):
+        """按订阅顺序把事件副本发送给各个监听器。某个监听器报错时记录日志，继续通知其他监听器。"""
         event = Event(kind, state.task_id, state.step, state.phase, **data)
         for listener in tuple(self.listeners):
             try:

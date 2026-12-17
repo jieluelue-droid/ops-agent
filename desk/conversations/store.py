@@ -16,6 +16,7 @@ class MemoryStore:
         self.rows[row["id"]] = row
 
     def create(self, owner):
+        """为用户新建一份空会话，并给它单独配一把锁，让不同会话可以同时处理消息。"""
         row = {
             "id": str(uuid4()),
             "owner": owner,
@@ -29,6 +30,7 @@ class MemoryStore:
 
     @asynccontextmanager
     async def access(self, cid, owner):
+        """先确认会话属于当前用户，再临时锁住这条会话，等调用方读写完毕后自动解锁。"""
         row = self.rows.get(cid)
         if not row or row["owner"] != owner:
             raise HTTPException(404, "找不到此会话")

@@ -13,13 +13,81 @@
 | `request_timeout_seconds` | 单次模型请求的超时秒数，仍受本轮剩余时间预算约束。 |
 | `parallel_tool_calls` | 可选，默认 `false`。设为 `true` 后向模型声明支持并行工具调用，并允许同批只读工具并发执行。 |
 
-可用 `AGENT_P0_MODEL_CONFIG` 指定另一份 TOML 文件。`AGENT_P0_TOOLS` 指向测试工具配置，`AGENT_P0_TOOL_URL` 指向独立测试服务。
+可用 `AGENT_P0_MODEL_CONFIG` 指定另一份 TOML 文件。使用 HTTP 工具时，设置 `AGENT_P0_TOOLS` 指向 JSON 配置文件，`AGENT_P0_TOOL_URL` 指向服务根地址。只用 Python 工具或纯对话时，这两个变量都可以省略。
 
 ```powershell
 .\.venv\Scripts\python.exe -m uvicorn desk.personal:create_app --factory --host 127.0.0.1 --port 8765
 ```
 
-工具配置文件是 JSON 数组。每项包含 `name`、`description`、`path`、`fields` 和 `read_only`。暂不使用工具时，可将文件内容设为 `[]`，仍需设置 `AGENT_P0_TOOL_URL` 为有效的 HTTP 服务根地址。独立测试服务、测试数据和回放脚本保留在本地。
+## 自定义工具
+
+Python 工具用 `@tool` 声明，显式注册后才对模型可见。可以先在 PyCharm 中运行以下示例，查看模型将收到的工具定义和本地执行结果。此示例不需要 API Key。
+
+```python
+from typing import Annotated
+
+from pydantic import Field
+
+from desk.tools import ToolRegistry, tool
+
+
+@tool
+def convert_temperature(
+    celsius: Annotated[float, Field(description="摄氏温度")],
+    digits: Annotated[int, Field(ge=0, le=4)] = 1,
+):
+    """将摄氏温度转换成华氏温度，按指定的小数位数四舍五入。"""
+    return {"fahrenheit": round(celsius * 1.8 + 32, digits)}
+
+
+registry = ToolRegistry()
+registry.register(convert_temperature)
+print(registry.definitions())
+print(registry.execute("convert_temperature", {"celsius": 20}, timeout=2))
+```
+
+接入会话服务时，把工具定义和下面的代码保存在根目录的 `my_agent.py`，可省略示例中创建注册表和打印结果的部分。配置好外部模型后，运行 `uv run uvicorn my_agent:app`。应用会同时加载配置中的 HTTP 工具。
+
+```python
+from desk.personal import create_app
+
+app = create_app(local_tools=[convert_temperature])
+```
+
+工具函数需要给每个输入参数标明类型。函数名和文档字符串默认用作名称和描述，也能用 `@tool(name="...", description="...")` 指定。参数支持整数、浮点数、布尔值、列表、Literal 枚举、嵌套 Pydantic 模型和默认值。工具返回可转换为 JSON 的业务数据，注册表统一包装成 `status` 和 `data`。
+
+需要手写参数结构或报告进度时，继承 [AgentTool](desk/tools/base.py)，声明 `name`、`description`、`parameters`，再实现 `execute(self, arguments)`。异步工具也可以实现 `async def execute(self, arguments, *, context)`，通过 `context.call_id`、`context.timeout` 获取调用信息，通过 `await context.update({"progress": 50})` 报告进度。注册时传入工具实例。
+
+### HTTP 工具配置
+
+配置文件是 JSON 数组。旧版 `fields` 仍支持必填非空字符串和枚举。新版使用 `parameters` 指定 JSON Schema，两者只能选一个。
+
+```json
+[
+  {
+    "name": "search_documents",
+    "description": "按关键词搜索文档",
+    "path": "/search",
+    "read_only": true,
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "query": {"type": "string", "minLength": 1},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 20}
+      },
+      "required": ["query"]
+    }
+  }
+]
+```
+
+注册表默认拒绝未声明的顶层参数，只允许引用同一份 Schema 中的定义。HTTP 工具把实际收到的参数作为 JSON 发送，省略可选参数时由服务端处理默认值。具体模型对 JSON Schema 关键字的支持范围可能不同。
+
+### 执行规则
+
+- 工具名不能重复，`ask_user` 由 Agent 保留。模型只接收名称、描述和参数结构。
+- 只注册可信的只读工具。Python 工具默认声明为只读，`read_only=False` 的工具会被跳过。该标记无法限制 Python 代码实际访问的资源。
+- 开启并行后，同一批次中只要有一个工具设置 `execution_mode="sequential"`，整批都按顺序执行。
 
 ## 代码模块
 
@@ -29,7 +97,7 @@
 | `desk/agent/` | 原生 Python 异步循环、任务状态、消息队列、事件和工具调用。 |
 | `desk/conversations/` | 会话 API、Cookie 校验和内存存储。 |
 | `desk/models/` | 模型配置和 Chat Completions 适配。 |
-| `desk/tools/` | 只读工具注册、参数校验和执行。 |
+| `desk/tools/` | Python 函数与类工具、HTTP 工具、统一注册和 JSON Schema 校验。 |
 | `desk/transport/` | 模型和工具共用的 HTTP 请求与超时处理。 |
 
 ## Agent Core

@@ -31,6 +31,7 @@ class ToolCalls:
     content: str | None = None
 
     def __post_init__(self):
+        """检查这批工具调用是否为空或有重复编号，确保每个结果都能找到对应的调用。"""
         if not self.calls or len({c.id for c in self.calls}) != len(self.calls):
             raise ValueError("expected nonempty tool calls with unique IDs")
 
