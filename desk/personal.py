@@ -8,7 +8,7 @@ from fastapi import FastAPI
 from desk.agent import Agent
 from desk.conversations.routes import mount_conversations
 from desk.conversations.store import MemoryStore
-from desk.models.chat_completions import load_chat_model
+from desk.models.config import load_chat_model
 from desk.tools import ToolRegistry, ToolSpec
 
 

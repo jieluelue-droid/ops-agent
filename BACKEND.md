@@ -2,18 +2,33 @@
 
 ## 启动与配置
 
-个人 Agent 启动时读取 [模型配置](config/model.toml)。将 `url` 改为模型服务的完整 Chat Completions 请求地址，`name` 改为提供方指定的模型 ID。切换模型时编辑文件并重启 Agent。
+个人 Agent 启动时读取 [模型配置](config/model.toml)。将 `url` 改为模型服务的完整请求地址，`name` 改为提供方指定的模型 ID。修改后重启 Agent。已有 Chat Completions 配置可以继续使用。
 
 | 模型配置项 | 用途 |
 |---|---|
-| `url` | 完整的请求地址，例如以 `/v1/chat/completions` 结尾的 URL。 |
+| `api` | 可选，显式设置 `openai-responses` 或 `openai-completions` 时优先使用指定协议。省略时，路径以 `/responses` 结尾的地址使用 Responses，其他地址使用 Chat Completions。 |
+| `url` | 完整的请求地址。程序不会自动添加或替换接口路径。 |
 | `name` | 请求中的模型 ID。 |
 | `api_key_env` | 存放 API Key 的环境变量名，默认是 `AGENT_MODEL_API_KEY`。无需鉴权的服务可省略。 |
-| `temperature`、`max_tokens` | 可选的采样温度和最大输出 token 数。 |
+| `temperature`、`max_tokens` | 可选的采样温度和最大输出 token 数。若模型不接受温度参数，请删除 `temperature`。Responses 请求会把 `max_tokens` 转为 `max_output_tokens`。 |
 | `request_timeout_seconds` | 单次模型请求的超时秒数，仍受本轮剩余时间预算约束。 |
 | `parallel_tool_calls` | 可选，默认 `false`。设为 `true` 后向模型声明支持并行工具调用，并允许同批只读工具并发执行。 |
 
 可用 `AGENT_P0_MODEL_CONFIG` 指定另一份 TOML 文件。使用 HTTP 工具时，设置 `AGENT_P0_TOOLS` 指向 JSON 配置文件，`AGENT_P0_TOOL_URL` 指向服务根地址。只用 Python 工具或纯对话时，这两个变量都可以省略。
+
+使用 Responses API 时，可将模型配置改成下面这样，并在启动环境里设置 `AGENT_MODEL_API_KEY`。
+
+```toml
+[model]
+api = "openai-responses"
+url = "https://api.openai.com/v1/responses"
+name = "your-model-id"
+api_key_env = "AGENT_MODEL_API_KEY"
+max_tokens = 1024
+request_timeout_seconds = 15
+```
+
+现有 Python 和 HTTP 工具无需改写。Responses 适配器使用 `store=false`，由应用按原顺序回传工具调用及其关联的推理项，再按 `call_id` 追加工具结果。当前支持非流式 JSON 请求和自定义函数工具。
 
 ```powershell
 .\.venv\Scripts\python.exe -m uvicorn desk.personal:create_app --factory --host 127.0.0.1 --port 8765
@@ -96,7 +111,7 @@ app = create_app(local_tools=[convert_temperature])
 | `desk/personal.py` | FastAPI 应用入口，加载配置并组装各模块。 |
 | `desk/agent/` | 原生 Python 异步循环、任务状态、消息队列、事件和工具调用。 |
 | `desk/conversations/` | 会话 API、Cookie 校验和内存存储。 |
-| `desk/models/` | 模型配置和 Chat Completions 适配。 |
+| `desk/models/` | 模型配置、Chat Completions 和 Responses 协议适配。 |
 | `desk/tools/` | Python 函数与类工具、HTTP 工具、统一注册和 JSON Schema 校验。 |
 | `desk/transport/` | 模型和工具共用的 HTTP 请求与超时处理。 |
 
@@ -129,12 +144,12 @@ async def run(model, tools, text):
 
 | 扩展点 | 约定 |
 |---|---|
-| [消息与决策](desk/agent/types.py) | 模型返回 `Reply`、`Call` 或 `ToolCalls`。Chat Completions 适配器单轮最多接受 16 个调用，调用编号必须唯一。工具结果按请求顺序回填。`ask_user` 必须单独调用。 |
+| [消息与决策](desk/agent/types.py) | 模型返回 `Reply`、`Call` 或 `ToolCalls`。两种协议单轮最多接受 16 个调用，调用编号必须唯一。工具结果按请求顺序回填。`ask_user` 必须单独调用。 |
 | `Hooks` | `transform_context(messages)` 返回模型所需的消息副本。`before_tool_call(call)` 返回拒绝代码或 `None`。`after_tool_call(call, result)` 返回处理后的结果。 |
 | [事件订阅](desk/agent/events.py) | 可订阅运行、轮次、消息和工具执行的开始与结束事件，以及 `waiting_input`。监听器可同步或异步，须及时返回。 |
 | 增量更新 | 自定义模型异步生成器可先产生文本增量，最后产生完整决策。工具异步生成器可先产生进度字典，最后产生带 `status` 的结果。只有最终消息写入上下文。 |
 
-内置 Chat Completions 适配器目前读取完整 JSON。HTTP 接口仍返回完整回复。中途控制、事件订阅和主动重试通过 Python 接口使用。会话和暂停任务保存在单进程内存中，重启后清空。
+两种模型适配器目前都读取完整 JSON。HTTP 接口仍返回完整回复。中途控制、事件订阅和主动重试通过 Python 接口使用。会话和暂停任务保存在单进程内存中，重启后清空。
 
 ## 会话 API
 

@@ -11,6 +11,7 @@ class Message(TypedDict, total=False):
     content: str | None
     tool_calls: list[dict]
     tool_call_id: str
+    provider_items: list[dict]
 
 
 @dataclass(frozen=True)
@@ -29,6 +30,8 @@ class Call:
 class ToolCalls:
     calls: tuple[Call, ...]
     content: str | None = None
+    # 某些模型需要原样回传同一轮的输出项，具体格式由适配器处理。
+    provider_items: list[dict] | None = field(default=None, repr=False)
 
     def __post_init__(self):
         """检查这批工具调用是否为空或有重复编号，确保每个结果都能找到对应的调用。"""

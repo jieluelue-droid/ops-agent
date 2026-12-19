@@ -32,7 +32,7 @@ def error(code):
 
 def assistant_message(batch: ToolCalls) -> Message:
     """把模型提出的一批工具调用写成一条助手消息，保留调用编号以便匹配返回结果。"""
-    return {
+    message: Message = {
         "role": "assistant", "content": batch.content,
         "tool_calls": [
             {"id": c.id, "type": "function",
@@ -40,6 +40,9 @@ def assistant_message(batch: ToolCalls) -> Message:
             for c in batch.calls
         ],
     }
+    if batch.provider_items:
+        message["provider_items"] = batch.provider_items
+    return message
 
 
 class AgentLoop:
