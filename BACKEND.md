@@ -100,9 +100,48 @@ app = create_app(local_tools=[convert_temperature])
 
 ### 执行规则
 
-- 工具名不能重复，`ask_user` 由 Agent 保留。模型只接收名称、描述和参数结构。
+- 工具名不能重复。`ask_user` 和 `set_task_context` 由 Agent 保留，必须各自单独调用。混合调用时整批拒绝。
 - 只注册可信的只读工具。Python 工具默认声明为只读，`read_only=False` 的工具会被跳过。该标记无法限制 Python 代码实际访问的资源。
 - 开启并行后，同一批次中只要有一个工具设置 `execution_mode="sequential"`，整批都按顺序执行。
+
+### 按需建立任务上下文
+
+`prompt()` 用本次用户原文初始化 [TaskContext](desk/agent/context.py) 的 `original_request` 和 `goal`。简单问题可以直接回答。复杂任务中，同一个模型可以单独调用内置工具 `set_task_context`，每次调用占用一轮模型决策。例如模型可提交以下参数。
+
+```json
+{
+  "goal": "排查 order-api 返回 502 的原因",
+  "scope": {"service": "order-api", "environment": "生产", "time_hint": "今天上午十点左右"},
+  "constraints": {"read_only": true},
+  "missing_fields": [],
+  "expected_output": ["故障原因", "相关依据"]
+}
+```
+
+程序校验后按字段合并，省略的字段保留原值。模型无法改写用户原文、来源或只读限制。普通描述保存在 `scope`，来源 `scope_sources` 标记为 `model`。模糊时间仅作描述。
+
+**需要限制访问范围的工具必须声明 `scope_bindings`。** 例如，以下 HTTP 工具把任务字段 `environment` 绑定到请求参数 `env`。
+
+```json
+[
+  {
+    "name": "inspect",
+    "description": "查询指定环境的实例状态",
+    "path": "/inspect",
+    "fields": {"env": ["生产", "测试"]},
+    "scope_bindings": {"environment": "env"},
+    "read_only": true
+  }
+]
+```
+
+Python 工具使用 `@tool(scope_bindings={"environment": "env"})`，类工具使用同名属性。当前只支持顶层字符串参数，要求显式传值并精确匹配。所有访问同一受限资源的工具都要配置相应映射。直接调用注册表不会经过 Agent 的任务范围检查。
+
+1. 模型提交受限字段时，程序把未验证的值放进 `pending_scope`，返回 `waiting_input` 并展示具体范围。用户回复“确认”后，程序才写入 `scope` 并标记来源为 `user`。其他回复会清除待确认值，交给模型继续处理。
+2. 如果调用方有可信的范围解析逻辑，可向 `Agent`、`build_personal_app` 或 `create_app` 传入同步函数 `scope_resolver(text)`。它只接收本任务的新用户输入，返回已核实的字符串字典，无法判断时返回 `{}`。解析结果标记为 `host`，无需重复确认。避免仅凭文本中出现某个词就授权。返回值会进入任务快照，请勿放入密钥。
+3. 即使模型直接请求工具，程序也会在执行前检查。缺少可信范围时返回 `missing_scope`，参数不一致时返回 `scope_mismatch`。模型可以补充上下文或修正调用。用户新输入经宿主解析后与已确认范围冲突时，本任务停止，需要新建任务。
+
+可通过 `state.task_context` 或会话回复的 `task_context` 查看快照。`resume()`、`steer()` 和模型失败重试沿用当前上下文。`prompt()` 和排队的 `follow_up()` 各自建立新上下文。历史消息、模型回答和工具数据都不会自动授予新任务访问范围。
 
 ## 代码模块
 
@@ -138,7 +177,7 @@ async def run(model, tools, text):
         unsubscribe()
 ```
 
-一个 Agent 同时只运行一个任务。`prompt()` 以传入的 `history` 开始新任务。`resume(text)` 回答追问，保留已获得的工具结果。`continue_run()` 在失败且消息以用户输入或工具结果结束时重试，步数耗尽后不能继续。返回的状态是快照。
+一个 Agent 同时只运行一个任务。`prompt()` 以传入的 `history` 开始新任务。`resume(text)` 回答追问，保留已获得的工具结果。`continue_run()` 在失败且消息以用户输入或工具结果结束时重试，步数耗尽、范围冲突或解析失败后不能继续。返回的状态是快照。
 
 同一事件循环里的其他协程可调用 `steer(text)` 在下一次推理前补充要求、`follow_up(text)` 在本次回答后追加任务，或用 `abort()` 取消运行。补充消息不会中止已发出的请求。取消可中止异步等待，无法回滚外部操作或强制停止线程中的同步函数。
 

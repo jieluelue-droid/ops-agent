@@ -15,11 +15,11 @@ from desk.tools import ToolRegistry, ToolSpec
 DEFAULT_MODEL_CONFIG = Path(__file__).resolve().parents[1] / "config" / "model.toml"
 
 
-def build_personal_app(model, tools, *, instructions=""):
-    """组装 FastAPI 应用，让每个新任务使用独立的 Agent，同时共用已配置的模型和工具。"""
+def build_personal_app(model, tools, *, instructions="", scope_resolver=None):
+    """每个任务使用独立的 Agent，共用模型、工具和可选的可信范围解析函数。"""
     app = FastAPI(title="个人 Agent", docs_url=None, redoc_url=None)
     app.state.agent_factory = partial(
-        Agent, model, tools, instructions=instructions,
+        Agent, model, tools, instructions=instructions, scope_resolver=scope_resolver,
         parallel_tools=getattr(model, "parallel_tool_calls", False),
     )
 
@@ -31,8 +31,8 @@ def build_personal_app(model, tools, *, instructions=""):
     return app
 
 
-def create_app(*, local_tools=()):
-    """加载可选的 HTTP 工具配置，并注册调用方明确提供的 Python 工具。"""
+def create_app(*, local_tools=(), scope_resolver=None):
+    """加载 HTTP 工具和宿主提供的 Python 工具、范围解析函数。"""
     path = os.getenv("AGENT_P0_TOOLS")
     specs = []
     if path:
@@ -45,4 +45,5 @@ def create_app(*, local_tools=()):
     tools = ToolRegistry(os.getenv("AGENT_P0_TOOL_URL"), specs)
     for item in local_tools:
         tools.register(item)
-    return build_personal_app(model, tools, instructions=os.getenv("AGENT_P0_INSTRUCTIONS", ""))
+    return build_personal_app(model, tools, instructions=os.getenv("AGENT_P0_INSTRUCTIONS", ""),
+                              scope_resolver=scope_resolver)

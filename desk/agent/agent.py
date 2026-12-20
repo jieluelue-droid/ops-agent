@@ -5,6 +5,7 @@ from copy import deepcopy
 from time import monotonic
 from uuid import uuid4
 
+from .context import TaskContext
 from .events import Events
 from .loop import AgentLoop, SYSTEM
 from .types import Hooks, Message, State
@@ -12,11 +13,11 @@ from .types import Hooks, Message, State
 
 class Agent:
     def __init__(self, model, tools, *, instructions="", hooks=None, parallel_tools=False,
-                 max_steps=8, max_seconds=20, clock=monotonic):
-        """为这个 Agent 配好模型、工具和运行限制，并创建独立的事件订阅列表。"""
+                 max_steps=8, max_seconds=20, clock=monotonic, scope_resolver=None):
+        """配置模型、工具和运行限制，可由宿主提供可信的任务范围解析函数。"""
         self.events = Events()
         self.loop = AgentLoop(model, tools, self.events, hooks or Hooks(), parallel_tools,
-                              max_steps, max_seconds, clock)
+                              max_steps, max_seconds, clock, scope_resolver)
         self.instructions = SYSTEM + "\n" + instructions
         self.state: State | None = None
         self._running: asyncio.Task | None = None
@@ -31,13 +32,13 @@ class Agent:
             raise RuntimeError("Agent is running, use steer or follow_up")
 
     async def prompt(self, text: str, *, task_id=None, history: list[Message] | None = None) -> State:
-        """用系统指令、传入的历史消息和本次提问开始新任务。已有追问时需先用 resume 回答。"""
+        """为本次提问创建独立上下文，历史对话只供模型参考，不继承旧任务的授权。"""
         self._idle()
         if self.state and self.state.phase == "waiting_input":
             raise RuntimeError("Use resume to answer the pending question")
         self.state = State(task_id or str(uuid4()), [
             {"role": "system", "content": self.instructions}, *deepcopy(history or []),
-        ])
+        ], task_context=TaskContext(text, text))
         return await self._run(text)
 
     async def resume(self, text: str) -> State:
@@ -48,10 +49,12 @@ class Agent:
         return await self._run(text)
 
     async def continue_run(self) -> State:
-        """在模型请求失败后，沿用最后的用户输入或工具结果重试。任务步数用完后不能重试。"""
+        """重试中断的模型请求。步数耗尽或新输入无法通过范围检查时，必须重新发起任务。"""
         self._idle()
         if not self.state or self.state.phase != "failed" or not self.state.messages:
             raise RuntimeError("No interrupted model request")
+        if self.state.problem in ("scope_conflict", "scope_resolution_error"):
+            raise RuntimeError("Cannot retry with unverified scope")
         if (self.state.step >= self.loop.max_steps
                 or self.state.messages[-1]["role"] not in ("user", "tool")):
             raise RuntimeError("Cannot retry a completed response")

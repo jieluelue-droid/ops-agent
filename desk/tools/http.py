@@ -17,6 +17,7 @@ class ToolSpec(BaseModel):
     parameters: dict | None = None
     read_only: bool
     execution_mode: str = Field(default="parallel", pattern="^(parallel|sequential)$")
+    scope_bindings: dict[str, str] | None = None
 
     @model_validator(mode="after")
     def check_parameters(self):
@@ -49,12 +50,13 @@ def validate_origin(base_url):
 
 class HttpTool(AgentTool):
     def __init__(self, origin, spec: ToolSpec, post):
-        """把服务地址和固定路径绑定到工具，模型只能提供请求参数。"""
+        """从配置读取服务地址、固定路径和范围映射，模型只能提供请求参数。"""
         self.name = spec.name
         self.description = spec.description
         self.parameters = spec.schema_for_model()
         self.read_only = spec.read_only
         self.execution_mode = spec.execution_mode
+        self.scope_bindings = spec.scope_bindings
         self.legacy_fields = spec.fields is not None
         self.url = origin + spec.path
         self.post = post

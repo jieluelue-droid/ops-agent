@@ -26,7 +26,7 @@ class Message(BaseModel):
 async def deliver(row, msg: Message, store: MemoryStore, agent_factory):
     """接收一条会话消息，决定是启动新任务，还是用这条消息回答上次的追问。
 
-    同一条消息重发时，优先返回已保存的回复，或继续等待仍在运行的任务，避免重复调用工具。
+    同一条消息重发时，复用已保存的回复和任务上下文快照，或等待仍在运行的任务。
     如果同一个消息编号对应了不同内容，就返回 HTTP 409。
     """
     key = str(msg.message_id)
@@ -64,7 +64,7 @@ async def deliver(row, msg: Message, store: MemoryStore, agent_factory):
     task = result.task_id
     at = datetime.now(UTC).isoformat(timespec="seconds")
     answer = {"role": "assistant", "task_id": task, "at": at, "trace": result.trace,
-              "text": result.reply, "phase": result.phase}
+              "text": result.reply, "phase": result.phase, "task_context": result.task_context.snapshot()}
     row["active"] = pending["agent"] if result.phase == "waiting_input" else None
     row["messages"].extend(
         [{"role": "user", "text": msg.text, "at": at, "task_id": task}, answer]

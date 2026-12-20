@@ -5,6 +5,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Literal, TypedDict
 
+from .context import TaskContext
+
 
 class Message(TypedDict, total=False):
     role: Literal["system", "user", "assistant", "tool"]
@@ -61,3 +63,4 @@ class State:
     problem: str = ""
     steering: deque[str] = field(default_factory=deque)
     follow_ups: deque[str] = field(default_factory=deque)
+    task_context: TaskContext = field(default_factory=lambda: TaskContext("", ""))

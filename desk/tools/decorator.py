@@ -28,14 +28,15 @@ def argument_model(function):
 
 
 class FunctionTool(AgentTool):
-    def __init__(self, function, *, name, description, read_only, execution_mode):
-        """保存函数并生成参数说明，函数文档字符串默认用作工具描述。"""
+    def __init__(self, function, *, name, description, read_only, execution_mode, scope_bindings=None):
+        """保存函数、范围映射和参数说明，函数文档字符串默认用作工具描述。"""
         if inspect.isgeneratorfunction(function) or inspect.isasyncgenfunction(function):
             raise ValueError("工具函数需要返回最终结果，发送进度请使用 ToolContext.update")
         self.name = name if name is not None else function.__name__
         self.description = description if description is not None else inspect.getdoc(function)
         self.read_only = read_only
         self.execution_mode = execution_mode
+        self.scope_bindings = scope_bindings
         self.function = function
         self.model = argument_model(function)
         self.parameters = self.model.model_json_schema()
@@ -50,11 +51,12 @@ class FunctionTool(AgentTool):
         return self.function(**dict(values))
 
 
-def tool(function=None, *, name=None, description=None, read_only=True, execution_mode="parallel"):
-    """用 @tool 或 @tool(...) 把一个带类型注解的函数变成可注册工具。"""
+def tool(function=None, *, name=None, description=None, read_only=True, execution_mode="parallel",
+         scope_bindings=None):
+    """把带类型注解的函数变成可注册工具，可指定任务范围字段对应的函数参数。"""
     def decorate(fn):
-        """把装饰器的设置和函数一起交给 FunctionTool。"""
+        """把装饰器的设置和范围映射一起交给 FunctionTool。"""
         return FunctionTool(fn, name=name, description=description, read_only=read_only,
-                            execution_mode=execution_mode)
+                            execution_mode=execution_mode, scope_bindings=scope_bindings)
 
     return decorate if function is None else decorate(function)

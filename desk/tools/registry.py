@@ -23,13 +23,14 @@ class RegisteredTool:
     tool: AgentTool
     validator: Draft202012Validator
     accepts_context: bool
+    bindings: dict[str, str]
 
 
 class ToolRegistry:
     def __init__(self, base_url=None, specs=(), *, post=apost_json):
-        """创建空注册表，或按旧版调用方式一次性加载多个 HTTP 工具。"""
+        """保留 Agent 内部工具名称，并按需批量加载 HTTP 工具。"""
         self._entries: dict[str, RegisteredTool] = {}
-        self._names = {"ask_user"}
+        self._names = {"ask_user", "set_task_context"}
         if base_url is None:
             if specs:
                 raise ValueError("HTTP 工具需要设置 AGENT_P0_TOOL_URL")
@@ -39,7 +40,7 @@ class ToolRegistry:
             self.register(HttpTool(origin, spec, post))
 
     def register(self, tool: AgentTool):
-        """启动时注册工具，拒绝重名和保留名。标记为可写的工具不会暴露给模型。"""
+        """注册只读工具时校验范围映射，防止配置错误导致限制失效。"""
         name = tool.name
         if not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", name):
             raise ValueError("invalid tool name")
@@ -56,16 +57,34 @@ class ToolRegistry:
         accepts_context = "context" in signature.parameters
         signature.bind({}, **({"context": None} if accepts_context else {}))
         validator = compile_parameters(tool.parameters)
-        self._entries[name] = RegisteredTool(tool, validator, accepts_context)
+        bindings = getattr(tool, "scope_bindings", None)
+        if bindings is None:
+            bindings = {}
+        properties = validator.schema.get("properties", {})
+        if not isinstance(bindings, dict) or any(
+            not isinstance(key, str) or not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_.-]{0,63}", key)
+            or not isinstance(arg, str) or arg not in properties
+            or not isinstance(properties[arg], dict) or properties[arg].get("type") != "string"
+            for key, arg in bindings.items()
+        ):
+            raise ValueError(f"invalid scope_bindings: {name}")
+        self._entries[name] = RegisteredTool(tool, validator, accepts_context, bindings.copy())
         self._names.add(name)
 
+    def scope_bindings(self):
+        """按工具名返回任务字段和参数的映射副本，供 Agent 执行前检查。"""
+        return {name: entry.bindings.copy() for name, entry in self._entries.items() if entry.bindings}
+
     def definitions(self):
-        """只返回模型选择工具需要的说明和参数，不暴露函数、服务地址或执行上下文。"""
-        return [
-            {"name": name, "description": entry.tool.description,
-             "parameters": deepcopy(entry.validator.schema)}
-            for name, entry in self._entries.items()
-        ]
+        """在受限工具说明中标注范围要求，保留两种模型协议通用的函数格式。"""
+        definitions = []
+        for name, entry in self._entries.items():
+            description = entry.tool.description
+            if entry.bindings:
+                description += "。调用前须确认任务范围（字段对应参数）" + json.dumps(entry.bindings)
+            definitions.append({"name": name, "description": description,
+                                "parameters": deepcopy(entry.validator.schema)})
+        return definitions
 
     def requires_sequential(self, name):
         """查询工具是否要求整批串行执行，未知工具留给执行阶段拒绝。"""

@@ -5,6 +5,7 @@ import json
 from collections.abc import AsyncIterable
 from copy import deepcopy
 
+from .context import SET_CONTEXT, TaskContext
 from .events import invoke, invoke_adapter, logger
 from .types import Call, Message, ModelError, Reply, State, ToolCalls
 
@@ -46,11 +47,14 @@ def assistant_message(batch: ToolCalls) -> Message:
 
 
 class AgentLoop:
-    def __init__(self, model, tools, events, hooks, parallel_tools, max_steps, max_seconds, clock):
-        """选好模型和工具的调用方法，优先使用异步接口，并保存执行时限、步数上限和并行设置。"""
+    def __init__(self, model, tools, events, hooks, parallel_tools, max_steps, max_seconds, clock,
+                 scope_resolver=None):
+        """保存模型、工具、范围解析器和运行限制，模型和工具优先使用异步接口。"""
         self.decide = getattr(model, "adecide", None) or model.decide
         self.execute = getattr(tools, "aexecute", None) or tools.execute
         self.tools = tools
+        self.scope_resolver = scope_resolver
+        self.bindings = getattr(tools, "scope_bindings", dict)
         self.events = events
         self.hooks = hooks
         self.parallel_tools = parallel_tools
@@ -101,11 +105,26 @@ class AgentLoop:
             logger.exception("Unexpected agent error")
             self.finish(state, "failed", "任务执行异常，请稍后重试。", "agent_error")
 
+    async def _user_input(self, state, text):
+        """仅把当前任务的新输入交给宿主解析。范围发生冲突时停止，避免继续查旧目标。"""
+        try:
+            accepted = state.task_context.accept_input(text, self.scope_resolver)
+        except Exception:
+            state.problem = "scope_resolution_error"
+            self.finish(state, "failed", "无法验证任务范围，请检查范围解析配置。", state.problem)
+            return False
+        if not accepted:
+            state.problem = "scope_conflict"
+            self.finish(state, "failed", "新范围与已确认范围冲突，请重新发起任务。", state.problem)
+            return False
+        await self._append(state, {"role": "user", "content": text})
+        return True
+
     async def _run_turns(self, state, text):
         """逐轮调用模型，直到需要用户补充信息、得到回答或用完执行预算。
 
         内层循环把工具结果和用户中途补充的要求交给模型，供下一轮决策使用。
-        外层循环在当前问题回答完后，按顺序处理用户排队追加的请求。
+        外层循环在当前问题回答完后，为排队追加的请求建立独立上下文。
         """
         while True:
             while True:
@@ -117,10 +136,12 @@ class AgentLoop:
                 await self.events.emit(state, "turn_start")
                 try:
                     if text is not None:
-                        await self._append(state, {"role": "user", "content": text})
+                        if not await self._user_input(state, text):
+                            return
                         text = None
                     for _ in range(len(state.steering)):
-                        await self._append(state, {"role": "user", "content": state.steering.popleft()})
+                        if not await self._user_input(state, state.steering.popleft()):
+                            return
                     decision, streaming = await self._decide(state)
                     if isinstance(decision, Reply):
                         await self._append(state, {"role": "assistant", "content": decision.text},
@@ -141,18 +162,19 @@ class AgentLoop:
                             decision.text, state.problem or "answered")
                 return
             text = state.follow_ups.popleft()
+            state.task_context = TaskContext(text, text)
             state.problem = ""
 
     async def _decide(self, state):
-        """用历史消息的副本和可用工具请求模型，返回模型的决定以及本轮是否使用了流式输出。"""
+        """把历史消息、业务工具和两个内置工具一起交给模型，不额外请求任务解析。"""
         messages = deepcopy(state.messages)
         if self.hooks.transform_context:
             messages = await invoke(self.hooks.transform_context, messages)
         started = self.clock()
         try:
             await asyncio.sleep(0)
-            decision = await invoke_adapter(self.decide, messages, [*self.tools.definitions(), ASK],
-                                            self._remaining())
+            definitions = [*self.tools.definitions(), deepcopy(ASK), deepcopy(SET_CONTEXT)]
+            decision = await invoke_adapter(self.decide, messages, definitions, self._remaining())
             streaming = isinstance(decision, AsyncIterable)
             if streaming:
                 await self.events.emit(state, "message_start", message={"role": "assistant", "content": ""})
@@ -178,56 +200,70 @@ class AgentLoop:
                 final = item
         return final
 
+    async def _pause(self, state, question, tool, reason, *, streaming=False):
+        """保存追问并暂停，用户的下一条消息将恢复当前任务。"""
+        state.reply = question
+        await self._append(state, {"role": "assistant", "content": question}, started=streaming)
+        state.phase = "waiting_input"
+        self._trace(state, "pause", state.phase, self.started, tool, reason)
+        await self.events.emit(state, "waiting_input")
+
     async def _tools(self, state, batch, streaming):
         """处理模型这轮提出的工具调用。
 
-        单独收到有效的追问时暂停任务，等待用户回答。追问和普通工具混在一起时拒绝整批调用。
+        追问和上下文更新必须单独调用。待确认的范围先回填工具结果，再由程序发起追问。
         普通工具可以串行或并行执行，结果始终按模型提出调用的顺序写回消息历史。
         """
         calls = batch.calls
         asking = any(call.name == "ask_user" for call in calls)
+        updating = any(call.name == "set_task_context" for call in calls)
         if asking and len(calls) == 1:
             args = calls[0].arguments
             question = args.get("question")
             if (set(args) == {"question"} and isinstance(question, str)
                     and question.strip() and len(question) <= 2000 and state.step < self.max_steps):
-                state.reply = question.strip()
-                await self._append(state, {"role": "assistant", "content": state.reply},
-                                   started=streaming)
-                state.phase = "waiting_input"
-                self._trace(state, "pause", state.phase, self.started, "ask_user", "clarification")
-                await self.events.emit(state, "waiting_input")
-                return
+                return await self._pause(state, question.strip(), "ask_user", "clarification",
+                                         streaming=streaming)
 
         await self._append(state, assistant_message(batch), started=streaming)
+        blocked = "invalid_clarification" if asking else None
+        if updating and len(calls) > 1:
+            blocked = "invalid_context_batch"
         sequential = getattr(self.tools, "requires_sequential", None)
         if (self.parallel_tools and len(calls) > 1
                 and not (sequential and any(sequential(c.name) for c in calls))):
             try:
                 async with asyncio.TaskGroup() as group:
-                    jobs = [group.create_task(self._execute(state, c, asking)) for c in calls]
+                    jobs = [group.create_task(self._execute(state, c, blocked)) for c in calls]
             except* TimeoutError:
                 raise TimeoutError from None
             results = [job.result() for job in jobs]
         else:
-            results = [await self._execute(state, c, asking) for c in calls]
-        state.problem = next((r["code"] for r in results if r.get("code")), "")
+            results = [await self._execute(state, c, blocked) for c in calls]
+        problem = next((r["code"] for r in results if r.get("code")), "")
+        if not updating or not state.problem or state.problem in ("invalid_context_batch", "invalid_task_context"):
+            state.problem = problem
         for call, result in zip(calls, results, strict=True):
             await self._append(state, {
                 "role": "tool", "tool_call_id": call.id,
                 "content": json.dumps(result, ensure_ascii=False),
             })
+        if updating and state.task_context.pending_scope and state.step < self.max_steps:
+            await self._pause(state, state.task_context.question(), "set_task_context", "confirm_scope")
 
-    async def _execute(self, state, call, asking):
-        """执行一次工具调用，通知订阅者工具何时开始和结束。即使调用被取消，也会记录状态。"""
+    async def _execute(self, state, call, blocked):
+        """处理被拒绝的批次、内部上下文更新和普通调用，统一记录事件与轨迹。"""
         started = self.clock()
         info = {"tool": call.name, "call_id": call.id}
         await self.events.emit(state, "tool_execution_start", **info)
         result = error("aborted")
         try:
             await asyncio.sleep(0)  # 允许订阅者在执行前取消
-            if asking:
-                result = error("invalid_clarification")
+            if blocked:
+                result = error(blocked)
+            elif call.name == "set_task_context":
+                protected = {key for fields in self.bindings().values() for key in fields}
+                result = state.task_context.propose(call.arguments, protected)
             else:
                 result = await self._dispatch(state, call)
             return result
@@ -236,7 +272,7 @@ class AgentLoop:
             await self.events.emit(state, "tool_execution_end", **info, status=result["status"])
 
     async def _dispatch(self, state, call):
-        """先检查是否允许调用工具，再执行并处理返回值。工具或回调出错时返回对应的错误代码。"""
+        """在前置回调结束后核对实际调用参数，确保越界请求不会到达工具。"""
         if self.hooks.before_tool_call:
             try:
                 block = await invoke(self.hooks.before_tool_call, call)
@@ -244,6 +280,11 @@ class AgentLoop:
                 return error("hook_error")
             if block:
                 return error(block)
+        bindings = self.bindings().get(call.name)
+        if bindings:
+            rejection = state.task_context.check_call(bindings, call.arguments)
+            if rejection:
+                return rejection
         timeout = self._remaining()
         try:
             if hasattr(self.tools, "aexecute_call"):

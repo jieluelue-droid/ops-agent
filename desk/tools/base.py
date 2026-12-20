@@ -28,6 +28,7 @@ class AgentTool(ABC):
     parameters: dict
     read_only: bool = True
     execution_mode: Literal["parallel", "sequential"] = "parallel"
+    scope_bindings: dict[str, str] | None = None
 
     @abstractmethod
     def execute(self, arguments: dict, **kwargs):
