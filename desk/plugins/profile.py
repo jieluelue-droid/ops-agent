@@ -1,0 +1,78 @@
+"""按 TOML 选择插件，应用共享无状态模型和工具，每个任务单独构建策略。"""
+
+import tomllib
+from pathlib import Path
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from desk.agent.contracts import RuntimePlugins
+from desk.tools import AgentTool, ToolRegistry
+
+from .builtin import builtin_registry
+from .registry import PluginRegistry
+
+
+DEFAULT_PROFILE = Path(__file__).resolve().parents[2] / "config" / "agent.toml"
+
+
+class AgentSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    model: str = "configured"
+    loop: str = "react"
+    context: str = "structured"
+    tools: list[str] = Field(default_factory=lambda: ["http", "python"])
+    skills: list[str] = Field(default_factory=list)
+    evidence: str | None = None
+    max_steps: int = Field(default=8, gt=0)
+    max_seconds: float = Field(default=20, gt=0, allow_inf_nan=False)
+    max_tool_calls: int | None = Field(default=None, gt=0)
+
+
+class Profile(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    agent: AgentSettings
+    plugins: dict[str, dict] = Field(default_factory=dict)
+
+
+def load_profile(path: str | Path = DEFAULT_PROFILE, *, registry: PluginRegistry | None = None, local_tools=()):
+    """加载并检查插件组合，返回可直接用于构建 Agent 的关键字参数。"""
+    path = Path(path).resolve()
+    with path.open("rb") as file:
+        profile = Profile.model_validate(tomllib.load(file))
+    settings = profile.agent
+    available = builtin_registry(path.parent, local_tools)
+    if registry is not None:
+        available.include(registry)
+    selected = set()
+
+    def bind(kind, name):
+        """按完整插件名绑定参数，禁止同一插件在列表里重复启用。"""
+        key = f"{kind}.{name}"
+        if key in selected:
+            raise ValueError(f"重复启用插件 {key}")
+        selected.add(key)
+        return available.bind(kind, name, profile.plugins.get(key, {}))
+
+    model_factory = bind("model", settings.model)
+    providers = [bind("tools", name) for name in settings.tools]
+    plugins = RuntimePlugins(
+        loop=bind("loop", settings.loop),
+        context=bind("context", settings.context),
+        skills=tuple(bind("skills", name) for name in settings.skills),
+        evidence=bind("evidence", settings.evidence) if settings.evidence is not None else None,
+    )
+    unused = profile.plugins.keys() - selected
+    if unused:
+        raise ValueError(f"配置了未启用的插件 {sorted(unused)}")
+    tools = ToolRegistry()
+    for provider in providers:
+        for item in provider():
+            if not isinstance(item, AgentTool):
+                raise ValueError("工具提供方必须返回 AgentTool 实例")
+            tools.register(item)
+    model = model_factory()
+    return dict(model=model, tools=tools, plugins=plugins,
+                max_steps=settings.max_steps, max_seconds=settings.max_seconds,
+                max_tool_calls=settings.max_tool_calls, parallel_tools=getattr(model, "parallel_tool_calls", False))

@@ -31,10 +31,11 @@ async def invoke(callback, *args):
 
 
 async def invoke_adapter(callback, *args):
-    """直接调用异步模型或工具，把同步调用放到工作线程，避免其他任务跟着等待。"""
+    """在工作线程运行同步插件和适配器，若返回可等待对象则回到事件循环等待。"""
     if inspect.iscoroutinefunction(callback) or inspect.isasyncgenfunction(callback):
         return await invoke(callback, *args)
-    return await asyncio.to_thread(callback, *args)
+    value = await asyncio.to_thread(callback, *args)
+    return await value if inspect.isawaitable(value) else value
 
 
 class Events:

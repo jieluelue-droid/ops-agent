@@ -131,3 +131,19 @@ class TaskContext:
             if arguments.get(argument) != self.scope[key]:
                 return mismatch(key, self.scope[key], arguments.get(argument))
         return None
+
+
+class TranscriptContext:
+    """只使用对话记录，不允许模型通过内置工具提议任务范围。"""
+
+    structured = False
+
+    async def prepare(self, turn):
+        """按原顺序返回本轮消息副本，保留工具调用和结果的配对。"""
+        return turn.messages
+
+
+class StructuredContext(TranscriptContext):
+    """保留完整的对话记录，同时开放由宿主校验的任务上下文工具。"""
+
+    structured = True

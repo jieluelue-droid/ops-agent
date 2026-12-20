@@ -1,0 +1,22 @@
+# 选择宿主已注册的插件。修改后重启应用，默认行为与原有配置一致。
+[agent]
+loop = "react"                # react 或 single_turn
+context = "structured"        # structured 或 transcript
+model = "configured"          # 沿用 config/model.toml 和 AGENT_P0_MODEL_CONFIG
+tools = ["http", "python"]    # 可设为 [] 关闭全部业务工具
+skills = []                   # 设为 ["markdown"] 时同时配置下方文件
+max_steps = 8
+max_seconds = 20
+# max_tool_calls = 128        # 默认按 max_steps × 16 计算
+# evidence = "memory"         # 取消注释以采集业务工具观测。省略时保持原工具响应。
+
+# [plugins."evidence.memory"]
+# mode = "optional"           # required 要求入选的每次成功调用至少产生一条观测
+# 不指定 tools 时采集全部成功的业务调用。按工具映射字段见 BACKEND.md。
+
+# [plugins."skills.markdown"]
+# path = "../skills/guide/SKILL.md"
+
+# [plugins."tools.http"]
+# path = "tools.json"
+# base_url = "http://127.0.0.1:8766"

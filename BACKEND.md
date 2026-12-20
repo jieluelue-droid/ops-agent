@@ -2,7 +2,7 @@
 
 ## 启动与配置
 
-个人 Agent 启动时读取 [模型配置](config/model.toml)。将 `url` 改为模型服务的完整请求地址，`name` 改为提供方指定的模型 ID。修改后重启 Agent。已有 Chat Completions 配置可以继续使用。
+个人 Agent 启动时先读取 [插件配置](config/agent.toml)，默认的 `configured` 模型插件继续读取 [模型配置](config/model.toml)。将 `url` 改为模型服务的完整请求地址，`name` 改为提供方指定的模型 ID。修改后重启 Agent。已有 Chat Completions 配置可以继续使用。
 
 | 模型配置项 | 用途 |
 |---|---|
@@ -33,6 +33,151 @@ request_timeout_seconds = 15
 ```powershell
 .\.venv\Scripts\python.exe -m uvicorn desk.personal:create_app --factory --host 127.0.0.1 --port 8765
 ```
+
+## 按业务选择插件
+
+默认配置保留现有工具循环和结构化任务上下文。可为不同助手各写一份 TOML，使用 `create_app(profile_path=...)` 或环境变量 `AGENT_PROFILE` 切换。显式路径优先。TOML 中插件参数的相对路径按这份配置所在目录解析。未指定的字段使用默认值。
+
+例如在 `config/chat.local.toml` 中配置纯问答。
+
+```toml
+[agent]
+loop = "single_turn"
+context = "transcript"
+model = "configured"
+tools = []
+skills = []
+max_steps = 1
+max_seconds = 20
+```
+
+```powershell
+$env:AGENT_PROFILE = "config/chat.local.toml"
+.\.venv\Scripts\python.exe -m uvicorn desk.personal:create_app --factory --host 127.0.0.1 --port 8765
+```
+
+| 配置项 | 内置选项与行为 |
+|---|---|
+| `loop` | `react` 允许多轮工具调用。`single_turn` 只请求文本回答，意外的工具调用会被拒绝。 |
+| `context` | `structured` 提供 `set_task_context`。`transcript` 仅提供消息记录，不开放该工具。受限参数始终由内核检查，后者需要宿主通过 `scope_resolver` 提供可信范围。 |
+| `model` | `configured` 复用原有模型配置。通过 `[plugins."model.configured"]` 下的 `path` 可为当前助手指定单独的模型文件。 |
+| `tools` | 默认 `["http", "python"]`。HTTP 工具使用原有环境变量或配置段中的 `path` 和 `base_url`。Python 工具由宿主通过 `local_tools` 传入。空列表禁用业务工具，`react` 的内置控制工具仍可用。 |
+| `skills` | 默认空列表。启用 `["markdown"]` 时在 `[plugins."skills.markdown"]` 中设置 `path`。每个新问题读取一次指定文件，作为系统说明随模型请求发送。仅支持显式指定的可信文本，不执行文件中的代码。 |
+| `evidence` | 默认省略。选择 `memory` 后按调用顺序登记观测，也可以注册自定义插件。见 [证据管理](#证据管理)。 |
+| `max_tool_calls` | 默认 `max_steps × 16`，包含内部控制调用、被拒绝和失败的调用。整批超限时不执行该批。 |
+
+### 开发业务插件
+
+用 [PluginRegistry](desk/plugins/registry.py) 显式登记可信的同步工厂或类。配置只选择注册名，不能指定 Python 导入路径。以下示例放在项目根目录的 `my_agent.py`，自定义策略先生成一份中间计划，之后根据工具结果作答。
+
+```python
+from desk.personal import create_app
+from desk.plugins import ModelRequest, PluginRegistry
+
+
+class PlanLoop:
+    def __init__(self, instruction: str):
+        """保存当前助手对计划的要求。"""
+        self.instruction = instruction
+        self.planned = False
+
+    async def next_step(self, turn):
+        """第一轮要求文字计划，后续轮次允许工具调用。"""
+        if not self.planned:
+            self.planned = True
+            return ModelRequest(use_tools=False, instructions=self.instruction, intermediate=True)
+        return ModelRequest()
+
+
+registry = PluginRegistry()
+registry.register("loop.plan", PlanLoop)
+app = create_app(profile_path="config/plan.local.toml", registry=registry)
+```
+
+对应的 `config/plan.local.toml` 如下，启动命令为 `uv run uvicorn my_agent:app`。
+
+```toml
+[agent]
+loop = "plan"
+
+[plugins."loop.plan"]
+instruction = "用两句话列出需要核实的事项。"
+```
+
+各类工厂接收对应配置段的关键字参数。未知注册名、重复项、未启用的配置段、工厂参数不匹配会导致加载失败。任务插件的实例在运行时构建，初始化失败时返回 `plugin_init`。
+
+| [插件接口](desk/agent/contracts.py) | 实现约定 |
+|---|---|
+| `loop.*` | `next_step(turn)` 返回 `ModelRequest`、`Call`、`ToolCalls` 或 `Reply`。中间文字用 `intermediate=True` 保留在本任务消息中。 |
+| `context.*` | 声明布尔属性 `structured`，通过 `prepare(turn)` 返回模型可见的消息列表，确保工具请求与结果配对。 |
+| `skills.*` | `instructions(turn)` 返回本轮说明或空字符串。 |
+| `evidence.*` | `process(call, result, task_context)` 接收已通过执行检查的结果副本。返回 `EvidenceBatch` 由内核登记，直接返回工具结果字典则原样处理。异常会返回 `evidence_error`。 |
+| `model.*` | 实现 `decide(messages, tools, timeout)` 或 `adecide(...)`，使用与内置适配器相同的消息与决策格式。 |
+| `tools.*` | 工厂返回一组 `AgentTool` 实例，统一经过工具注册、只读过滤、参数和范围检查。 |
+
+Loop、上下文、技能、证据插件按请求创建。`resume`、`steer` 和模型重试沿用当前实例，新的 `prompt` 和排队的 `follow_up` 重新创建。`turn` 包含任务编号、步数、消息、任务上下文和证据引用的副本。模型和工具在应用启动时创建并共享，请勿在其中保存某个用户的任务状态。
+
+插件运行于同一 Python 进程，只加载可信实现。内核约束通过其接口发起的模型和工具调用，无法隔离插件自己发起的系统访问。取消和超时可结束等待，无法强制终止已经运行的同步线程。独立 Python 调用可使用 `Agent(**load_profile("config/agent.toml"))`，其中 `load_profile` 从 `desk.plugins` 导入。
+
+## 证据管理
+
+在 [插件配置](config/agent.toml) 的 `[agent]` 中启用 `evidence = "memory"` 并重启应用。默认每次成功的业务工具调用产生一条观测，来源为工具名，数据取自工具结果 `data`。普通问答、控制工具、失败和被拦截的调用不会产生证据。关闭采集时，工具权限和任务范围检查仍然生效。
+
+可以在业务配置中按工具指定输出映射。以下示例只采集 `inspect`，读取工具返回的 `env`、`instance` 和 `at`。将配置合并到已有的 `[agent]` 段，避免重复声明。
+
+```toml
+[agent]
+evidence = "memory"
+
+[plugins."evidence.memory"]
+mode = "optional"
+
+[plugins."evidence.memory".tools.inspect]
+source = "monitor"
+observed_at = "at"
+scope_mapping = { environment = "env", instance = "instance" }
+# 若 data.rows 是记录列表，取消下一行注释，以上映射将逐条读取 rows 中的对象。
+# items_field = "rows"
+```
+
+- 省略 `tools` 时采集全部成功的业务工具。指定后仅采集列出的工具，其他工具保持原结果。没有映射的范围和观测时间留空，不能用请求参数或采集时间代填。
+- `optional` 允许提取结果为空。`required` 要求每次入选调用至少产生一条观测，否则返回 `evidence_missing`。内置映射将 `data = null` 或指定列表为空视为零条观测，保留数值零和布尔假值。`disabled` 关闭采集。这里的要求只针对工具结果，尚未校验最终回答的引用和因果关系。
+- 字段映射只支持直接属性。范围值使用字符串，观测时间使用带时区的 ISO 8601 日期时间。配置字段缺失或格式错误时返回 `evidence_mapping`。并行调用按发起顺序编号，每条记录保留所属工具完成时的 UTC 采集时间。
+
+### 查询记录
+
+模型收到的工具结果保留 `data`，另附 `evidence` 引用列表。编号由内核生成，`index` 从 0 开始，表示本次调用中的观测顺序。例如 `E2` 可以对应同一次调用的第二条观测。Python 调用方从任务快照读取原文。
+
+```python
+record = state.evidence_store.get("E1")  # 未找到时返回 None
+rows = state.evidence_store.list(tool_name="inspect")  # 也可用 call_id 筛选
+refs = state.evidence_store.metadata()
+```
+
+策略通过 `turn.evidence` 查看当前请求的引用。会话回复和任务查询仅在有记录时返回 `evidence` 元数据，不额外返回工具原文。范围、来源和限制说明会显示给调用方，避免映射敏感字段。任务完成后，会话中只保留引用快照。证据库在内存中，追问和重试复用，新的 `prompt` 重新编号。排队的 `follow_up` 清空前一问题的记录并继续编号，避免与同一任务历史中的编号混淆。
+
+### 接入业务校验
+
+通用接口见 [EvidenceAdapter 和 EvidenceValidator](desk/evidence/types.py)。未提供校验器时，全部记录标为 `unverified`。宿主可用以下工厂注册自己的实现，配置中选择 `evidence = "business"` 并将参数段改为 `[plugins."evidence.business"]`。
+
+```python
+from desk.evidence import EvidenceManager, EvidenceValidator
+from desk.plugins import PluginRegistry
+
+
+def register_evidence(registry: PluginRegistry, validator_factory):
+    """为每个请求创建独立的业务校验器，复用统一的采集和登记流程。"""
+    def build(mode="optional", tools=None):
+        """由宿主提供工厂，配置只指定采集选项。"""
+        validator: EvidenceValidator = validator_factory()
+        return EvidenceManager(mode=mode, tools=tools, validator=validator)
+
+    registry.register("evidence.business", build)
+```
+
+校验器实现同步方法 `validate(observation, task_context) -> ValidationResult`，接收观测和任务上下文字典的副本。可返回 `valid`、`limited`、`unverified` 或 `invalid`，通过 `limitations` 说明适用限制。任一观测被判为 `invalid` 时，整次调用不入库，模型仅收到 `evidence_invalid`。校验器返回类型错误或抛出异常时分别返回 `evidence_protocol` 或 `evidence_error`。
+
+如需解析嵌套数据，可将自定义适配器传入 `EvidenceManager(adapter=...)`，实现同步方法 `extract(call, data) -> Sequence[Observation]`。这会接管入选工具的字段提取。适配器只负责提取，成功时完整的 `data` 仍发给模型，需要脱敏时请在工具或 `after_tool_call` 中先处理。同步提取和校验在工作线程执行，配置文件不能导入可执行代码。
 
 ## 自定义工具
 
@@ -148,7 +293,9 @@ Python 工具使用 `@tool(scope_bindings={"environment": "env"})`，类工具�
 | 路径 | 职责 |
 |---|---|
 | `desk/personal.py` | FastAPI 应用入口，加载配置并组装各模块。 |
-| `desk/agent/` | 原生 Python 异步循环、任务状态、消息队列、事件和工具调用。 |
+| `desk/agent/` | 原生 Python 运行内核、内置循环策略、任务状态、消息队列和事件。 |
+| `desk/plugins/` | 注册插件、加载 TOML 配置并装配内置插件和业务扩展。 |
+| `desk/evidence/` | 工具观测映射、校验接口、任务内证据登记和查询。 |
 | `desk/conversations/` | 会话 API、Cookie 校验和内存存储。 |
 | `desk/models/` | 模型配置、Chat Completions 和 Responses 协议适配。 |
 | `desk/tools/` | Python 函数与类工具、HTTP 工具、统一注册和 JSON Schema 校验。 |
@@ -156,7 +303,7 @@ Python 工具使用 `@tool(scope_bindings={"environment": "env"})`，类工具�
 
 ## Agent Core
 
-可从 [Agent](desk/agent/agent.py) 进入 [双层循环](desk/agent/loop.py)。内层处理模型返回的工具调用和用户中途补充的消息，外层在回答完成后取出排队的后续请求。每次调用模型消耗一步。一个任务默认最多 8 步，追问恢复沿用剩余步数。每次启动、恢复或重试有 20 秒处理时间，用户等待时间不计入。
+可从 [Agent](desk/agent/agent.py) 进入 [AgentRuntime](desk/agent/runtime.py)。内核在每轮调用 [Loop 策略](desk/agent/loop.py)，处理工具调用、追问和中途消息，在回答完成后取出排队的请求。每轮决策消耗一步，策略直接调用工具也计步。一个任务默认最多 8 步，追问和排队的请求共享剩余预算。每次启动、恢复或重试有 20 秒处理时间，用户等待时间不计入。
 
 下例直接使用 Python 接口。调用方提供模型和工具注册表实例，FastAPI 应用在 [personal.py](desk/personal.py) 中装配相同依赖。
 
@@ -177,7 +324,7 @@ async def run(model, tools, text):
         unsubscribe()
 ```
 
-一个 Agent 同时只运行一个任务。`prompt()` 以传入的 `history` 开始新任务。`resume(text)` 回答追问，保留已获得的工具结果。`continue_run()` 在失败且消息以用户输入或工具结果结束时重试，步数耗尽、范围冲突或解析失败后不能继续。返回的状态是快照。
+一个 Agent 同时只运行一个任务。`prompt()` 以传入的 `history` 开始新任务。`resume(text)` 回答追问，保留已获得的工具结果。`continue_run()` 仅在存在中断的模型请求且还有步数时重试，复用上次策略决定，避免重复推进计划。返回的状态是快照。
 
 同一事件循环里的其他协程可调用 `steer(text)` 在下一次推理前补充要求、`follow_up(text)` 在本次回答后追加任务，或用 `abort()` 取消运行。补充消息不会中止已发出的请求。取消可中止异步等待，无法回滚外部操作或强制停止线程中的同步函数。
 

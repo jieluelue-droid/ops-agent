@@ -5,6 +5,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Literal, TypedDict
 
+from desk.evidence import EvidenceStore
+
 from .context import TaskContext
 
 
@@ -46,6 +48,26 @@ class ModelError(Exception):
 
 
 @dataclass(frozen=True)
+class Turn:
+    """插件收到的本轮快照。修改其中的消息或范围不会改变宿主保存的任务。"""
+
+    task_id: str
+    step: int
+    messages: list[Message]
+    task_context: dict
+    evidence: list[dict] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class ModelRequest:
+    """请求一次模型推理。可关闭工具或把本轮文字作为中间结果留给下一轮策略。"""
+
+    use_tools: bool = True
+    instructions: str = ""
+    intermediate: bool = False
+
+
+@dataclass(frozen=True)
 class Hooks:
     transform_context: Callable | None = None
     before_tool_call: Callable | None = None
@@ -64,3 +86,5 @@ class State:
     steering: deque[str] = field(default_factory=deque)
     follow_ups: deque[str] = field(default_factory=deque)
     task_context: TaskContext = field(default_factory=lambda: TaskContext("", ""))
+    tool_calls: int = 0
+    evidence_store: EvidenceStore = field(default_factory=EvidenceStore)

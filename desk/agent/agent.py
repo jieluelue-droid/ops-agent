@@ -5,19 +5,21 @@ from copy import deepcopy
 from time import monotonic
 from uuid import uuid4
 
-from .context import TaskContext
 from .events import Events
-from .loop import AgentLoop, SYSTEM
+from .runtime import AgentRuntime, SYSTEM
 from .types import Hooks, Message, State
 
 
 class Agent:
     def __init__(self, model, tools, *, instructions="", hooks=None, parallel_tools=False,
-                 max_steps=8, max_seconds=20, clock=monotonic, scope_resolver=None):
-        """配置模型、工具和运行限制，可由宿主提供可信的任务范围解析函数。"""
+                 max_steps=8, max_seconds=20, clock=monotonic, scope_resolver=None,
+                 plugins=None, max_tool_calls=None):
+        """装配运行内核、任务插件和预算，保留直接传入模型与工具的调用方式。"""
         self.events = Events()
-        self.loop = AgentLoop(model, tools, self.events, hooks or Hooks(), parallel_tools,
-                              max_steps, max_seconds, clock, scope_resolver)
+        self.runtime = AgentRuntime(model, tools, self.events, hooks or Hooks(), parallel_tools,
+                                    max_steps, max_seconds, clock, scope_resolver,
+                                    plugins=plugins, max_tool_calls=max_tool_calls)
+        self.loop = self.runtime  # 兼容已有的 agent.loop.tools 等访问方式。
         self.instructions = SYSTEM + "\n" + instructions
         self.state: State | None = None
         self._running: asyncio.Task | None = None
@@ -38,7 +40,7 @@ class Agent:
             raise RuntimeError("Use resume to answer the pending question")
         self.state = State(task_id or str(uuid4()), [
             {"role": "system", "content": self.instructions}, *deepcopy(history or []),
-        ], task_context=TaskContext(text, text))
+        ])
         return await self._run(text)
 
     async def resume(self, text: str) -> State:
@@ -49,14 +51,11 @@ class Agent:
         return await self._run(text)
 
     async def continue_run(self) -> State:
-        """重试中断的模型请求。步数耗尽或新输入无法通过范围检查时，必须重新发起任务。"""
+        """在原插件状态上重试模型请求，不能重置预算或绕过范围检查。"""
         self._idle()
         if not self.state or self.state.phase != "failed" or not self.state.messages:
             raise RuntimeError("No interrupted model request")
-        if self.state.problem in ("scope_conflict", "scope_resolution_error"):
-            raise RuntimeError("Cannot retry with unverified scope")
-        if (self.state.step >= self.loop.max_steps
-                or self.state.messages[-1]["role"] not in ("user", "tool")):
+        if self.state.step >= self.runtime.max_steps or self.runtime.pending_model is None:
             raise RuntimeError("Cannot retry a completed response")
         return await self._run(None)
 
@@ -81,18 +80,17 @@ class Agent:
             self._running.cancel()
 
     async def _run(self, text):
-        """启动一次执行，处理取消请求，并在结束时通知订阅者。返回的状态副本不受后续执行影响。"""
+        """交给内核执行，结束时处理取消、通知订阅者并返回任务快照。"""
         state = self.state
         state.phase = "running"
         state.reply = ""
-        self.loop.started = self.loop.clock()
-        self._running = asyncio.create_task(self.loop.run(state, text))
+        self._running = asyncio.create_task(self.runtime.run(state, text))
         try:
             await self._running
         except asyncio.CancelledError:
             if asyncio.current_task().cancelling():
                 raise
-            self.loop.finish(state, "aborted", "任务已取消。", "aborted")
+            self.runtime.finish(state, "aborted", "任务已取消。", "aborted")
         finally:
             try:
                 await self.events.emit(state, "agent_end")
