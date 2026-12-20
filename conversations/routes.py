@@ -6,8 +6,8 @@ from uuid import UUID, uuid5
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, StringConstraints
 
-from desk.conversations.auth import ensure_session, request_owner
-from desk.conversations.store import MemoryStore
+from conversations.auth import ensure_session, request_owner
+from conversations.store import MemoryStore
 
 HISTORY_LIMIT = 8
 MESSAGE_LIMIT = 2000

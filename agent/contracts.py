@@ -4,7 +4,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Protocol
 
-from desk.evidence import EvidenceBatch
+from evidence import EvidenceBatch
 
 from .context import StructuredContext
 from .loop import ReactLoop

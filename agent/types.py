@@ -5,7 +5,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Literal, TypedDict
 
-from desk.evidence import EvidenceStore
+from evidence import EvidenceStore
 
 from .context import TaskContext
 

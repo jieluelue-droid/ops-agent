@@ -7,7 +7,7 @@ from typing import Literal
 
 from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field
 
-from desk.transport.http import apost_json
+from transport.http import apost_json
 
 from .base import ModelClient
 

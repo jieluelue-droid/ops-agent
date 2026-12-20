@@ -6,8 +6,8 @@ from abc import ABC, abstractmethod
 
 import httpx
 
-from desk.agent.types import Call, ModelError
-from desk.transport.http import apost_json, send_request
+from agent.types import Call, ModelError
+from transport.http import apost_json, send_request
 
 
 def parse_function(call_id, name, arguments):

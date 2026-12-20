@@ -11,7 +11,7 @@ from functools import partial
 from jsonschema import Draft202012Validator
 from pydantic_core import to_jsonable_python
 
-from desk.transport.http import apost_json
+from transport.http import apost_json
 
 from .base import AgentTool, ToolContext, ToolError, error
 from .http import HttpTool, ToolSpec as ToolSpec, validate_origin

@@ -5,14 +5,14 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from desk.agent.contracts import RuntimePlugins
-from desk.tools import AgentTool, ToolRegistry
+from agent.contracts import RuntimePlugins
+from tools import AgentTool, ToolRegistry
 
 from .builtin import builtin_registry
 from .registry import PluginRegistry
 
 
-DEFAULT_PROFILE = Path(__file__).resolve().parents[2] / "config" / "agent.toml"
+DEFAULT_PROFILE = Path(__file__).resolve().parents[1] / "config" / "agent.toml"
 
 
 class AgentSettings(BaseModel):

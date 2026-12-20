@@ -3,7 +3,7 @@
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from desk.transport.http import send_request
+from transport.http import send_request
 
 from .base import AgentTool, ToolContext, ToolError
 

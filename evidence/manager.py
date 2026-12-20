@@ -12,7 +12,7 @@ from .types import (
 )
 
 if TYPE_CHECKING:
-    from desk.agent import Call
+    from agent import Call
 
 
 class ToolMapping(BaseModel):

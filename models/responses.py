@@ -1,6 +1,6 @@
 """无状态 Responses API 适配器，历史和工具结果由当前任务保存。"""
 
-from desk.agent.types import Reply, ToolCalls
+from agent.types import Reply, ToolCalls
 
 from .base import ModelClient, parse_function
 

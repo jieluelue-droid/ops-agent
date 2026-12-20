@@ -1,6 +1,6 @@
 """Chat Completions 的请求与响应转换。"""
 
-from desk.agent.types import Call as Call, ModelError as ModelError, Reply, ToolCalls
+from agent.types import Call as Call, ModelError as ModelError, Reply, ToolCalls
 
 from .base import ModelClient, parse_function
 from .config import ModelSettings as ModelSettings, load_chat_model as load_chat_model

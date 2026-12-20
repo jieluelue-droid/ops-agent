@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Annotated, Literal, Protocol
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, JsonValue, StringConstraints
 
 if TYPE_CHECKING:
-    from desk.agent import Call
+    from agent import Call
 
 Label = Annotated[str, StringConstraints(pattern=r"\S")]
 

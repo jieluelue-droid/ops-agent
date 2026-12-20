@@ -4,18 +4,18 @@ import json
 import os
 from pathlib import Path
 
-from desk.agent.context import StructuredContext, TranscriptContext
-from desk.agent.loop import ReactLoop, SingleTurnLoop
-from desk.evidence import EvidenceManager
-from desk.models.config import load_chat_model
-from desk.tools import ToolSpec
-from desk.tools.http import HttpTool, validate_origin
-from desk.transport.http import apost_json
+from agent.context import StructuredContext, TranscriptContext
+from agent.loop import ReactLoop, SingleTurnLoop
+from evidence import EvidenceManager
+from models.config import load_chat_model
+from tools import ToolSpec
+from tools.http import HttpTool, validate_origin
+from transport.http import apost_json
 
 from .registry import PluginRegistry
 
 
-DEFAULT_MODEL_CONFIG = Path(__file__).resolve().parents[2] / "config" / "model.toml"
+DEFAULT_MODEL_CONFIG = Path(__file__).resolve().parents[1] / "config" / "model.toml"
 
 
 class MarkdownSkill:

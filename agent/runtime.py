@@ -6,7 +6,7 @@ from collections.abc import AsyncIterable
 from copy import deepcopy
 from datetime import UTC, datetime
 
-from desk.evidence import EvidenceBatch
+from evidence import EvidenceBatch
 
 from .context import SET_CONTEXT, TaskContext
 from .contracts import RuntimePlugins

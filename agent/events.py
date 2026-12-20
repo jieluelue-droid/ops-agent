@@ -8,7 +8,7 @@ from dataclasses import dataclass
 
 from .types import Message, State
 
-logger = logging.getLogger("desk.agent")
+logger = logging.getLogger("agent")
 
 
 @dataclass(frozen=True)

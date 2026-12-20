@@ -4,11 +4,11 @@ from pathlib import Path
 
 from fastapi import FastAPI
 
-from desk.agent import Agent
-from desk.conversations.routes import mount_conversations
-from desk.conversations.store import MemoryStore
-from desk.plugins import DEFAULT_PROFILE, load_profile
-from desk.plugins.builtin import DEFAULT_MODEL_CONFIG as DEFAULT_MODEL_CONFIG
+from agent import Agent
+from conversations.routes import mount_conversations
+from conversations.store import MemoryStore
+from plugins import DEFAULT_PROFILE, load_profile
+from plugins.builtin import DEFAULT_MODEL_CONFIG as DEFAULT_MODEL_CONFIG
 
 
 def build_personal_app(model, tools, *, instructions="", scope_resolver=None,

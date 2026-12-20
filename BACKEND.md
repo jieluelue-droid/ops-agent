@@ -31,7 +31,7 @@ request_timeout_seconds = 15
 现有 Python 和 HTTP 工具无需改写。Responses 适配器使用 `store=false`，由应用按原顺序回传工具调用及其关联的推理项，再按 `call_id` 追加工具结果。当前支持非流式 JSON 请求和自定义函数工具。
 
 ```powershell
-.\.venv\Scripts\python.exe -m uvicorn desk.personal:create_app --factory --host 127.0.0.1 --port 8765
+.\.venv\Scripts\python.exe -m uvicorn personal:create_app --factory --host 127.0.0.1 --port 8765
 ```
 
 ## 按业务选择插件
@@ -53,7 +53,7 @@ max_seconds = 20
 
 ```powershell
 $env:AGENT_PROFILE = "config/chat.local.toml"
-.\.venv\Scripts\python.exe -m uvicorn desk.personal:create_app --factory --host 127.0.0.1 --port 8765
+.\.venv\Scripts\python.exe -m uvicorn personal:create_app --factory --host 127.0.0.1 --port 8765
 ```
 
 | 配置项 | 内置选项与行为 |
@@ -68,11 +68,11 @@ $env:AGENT_PROFILE = "config/chat.local.toml"
 
 ### 开发业务插件
 
-用 [PluginRegistry](desk/plugins/registry.py) 显式登记可信的同步工厂或类。配置只选择注册名，不能指定 Python 导入路径。以下示例放在项目根目录的 `my_agent.py`，自定义策略先生成一份中间计划，之后根据工具结果作答。
+用 [PluginRegistry](plugins/registry.py) 显式登记可信的同步工厂或类。配置只选择注册名，不能指定 Python 导入路径。以下示例放在项目根目录的 `my_agent.py`，自定义策略先生成一份中间计划，之后根据工具结果作答。
 
 ```python
-from desk.personal import create_app
-from desk.plugins import ModelRequest, PluginRegistry
+from personal import create_app
+from plugins import ModelRequest, PluginRegistry
 
 
 class PlanLoop:
@@ -106,7 +106,7 @@ instruction = "用两句话列出需要核实的事项。"
 
 各类工厂接收对应配置段的关键字参数。未知注册名、重复项、未启用的配置段、工厂参数不匹配会导致加载失败。任务插件的实例在运行时构建，初始化失败时返回 `plugin_init`。
 
-| [插件接口](desk/agent/contracts.py) | 实现约定 |
+| [插件接口](agent/contracts.py) | 实现约定 |
 |---|---|
 | `loop.*` | `next_step(turn)` 返回 `ModelRequest`、`Call`、`ToolCalls` 或 `Reply`。中间文字用 `intermediate=True` 保留在本任务消息中。 |
 | `context.*` | 声明布尔属性 `structured`，通过 `prepare(turn)` 返回模型可见的消息列表，确保工具请求与结果配对。 |
@@ -117,7 +117,7 @@ instruction = "用两句话列出需要核实的事项。"
 
 Loop、上下文、技能、证据插件按请求创建。`resume`、`steer` 和模型重试沿用当前实例，新的 `prompt` 和排队的 `follow_up` 重新创建。`turn` 包含任务编号、步数、消息、任务上下文和证据引用的副本。模型和工具在应用启动时创建并共享，请勿在其中保存某个用户的任务状态。
 
-插件运行于同一 Python 进程，只加载可信实现。内核约束通过其接口发起的模型和工具调用，无法隔离插件自己发起的系统访问。取消和超时可结束等待，无法强制终止已经运行的同步线程。独立 Python 调用可使用 `Agent(**load_profile("config/agent.toml"))`，其中 `load_profile` 从 `desk.plugins` 导入。
+插件运行于同一 Python 进程，只加载可信实现。内核约束通过其接口发起的模型和工具调用，无法隔离插件自己发起的系统访问。取消和超时可结束等待，无法强制终止已经运行的同步线程。独立 Python 调用可使用 `Agent(**load_profile("config/agent.toml"))`，其中 `load_profile` 从 `plugins` 导入。
 
 ## 证据管理
 
@@ -158,11 +158,11 @@ refs = state.evidence_store.metadata()
 
 ### 接入业务校验
 
-通用接口见 [EvidenceAdapter 和 EvidenceValidator](desk/evidence/types.py)。未提供校验器时，全部记录标为 `unverified`。宿主可用以下工厂注册自己的实现，配置中选择 `evidence = "business"` 并将参数段改为 `[plugins."evidence.business"]`。
+通用接口见 [EvidenceAdapter 和 EvidenceValidator](evidence/types.py)。未提供校验器时，全部记录标为 `unverified`。宿主可用以下工厂注册自己的实现，配置中选择 `evidence = "business"` 并将参数段改为 `[plugins."evidence.business"]`。
 
 ```python
-from desk.evidence import EvidenceManager, EvidenceValidator
-from desk.plugins import PluginRegistry
+from evidence import EvidenceManager, EvidenceValidator
+from plugins import PluginRegistry
 
 
 def register_evidence(registry: PluginRegistry, validator_factory):
@@ -188,7 +188,7 @@ from typing import Annotated
 
 from pydantic import Field
 
-from desk.tools import ToolRegistry, tool
+from tools import ToolRegistry, tool
 
 
 @tool
@@ -209,14 +209,14 @@ print(registry.execute("convert_temperature", {"celsius": 20}, timeout=2))
 接入会话服务时，把工具定义和下面的代码保存在根目录的 `my_agent.py`，可省略示例中创建注册表和打印结果的部分。配置好外部模型后，运行 `uv run uvicorn my_agent:app`。应用会同时加载配置中的 HTTP 工具。
 
 ```python
-from desk.personal import create_app
+from personal import create_app
 
 app = create_app(local_tools=[convert_temperature])
 ```
 
 工具函数需要给每个输入参数标明类型。函数名和文档字符串默认用作名称和描述，也能用 `@tool(name="...", description="...")` 指定。参数支持整数、浮点数、布尔值、列表、Literal 枚举、嵌套 Pydantic 模型和默认值。工具返回可转换为 JSON 的业务数据，注册表统一包装成 `status` 和 `data`。
 
-需要手写参数结构或报告进度时，继承 [AgentTool](desk/tools/base.py)，声明 `name`、`description`、`parameters`，再实现 `execute(self, arguments)`。异步工具也可以实现 `async def execute(self, arguments, *, context)`，通过 `context.call_id`、`context.timeout` 获取调用信息，通过 `await context.update({"progress": 50})` 报告进度。注册时传入工具实例。
+需要手写参数结构或报告进度时，继承 [AgentTool](tools/base.py)，声明 `name`、`description`、`parameters`，再实现 `execute(self, arguments)`。异步工具也可以实现 `async def execute(self, arguments, *, context)`，通过 `context.call_id`、`context.timeout` 获取调用信息，通过 `await context.update({"progress": 50})` 报告进度。注册时传入工具实例。
 
 ### HTTP 工具配置
 
@@ -251,7 +251,7 @@ app = create_app(local_tools=[convert_temperature])
 
 ### 按需建立任务上下文
 
-`prompt()` 用本次用户原文初始化 [TaskContext](desk/agent/context.py) 的 `original_request` 和 `goal`。简单问题可以直接回答。复杂任务中，同一个模型可以单独调用内置工具 `set_task_context`，每次调用占用一轮模型决策。例如模型可提交以下参数。
+`prompt()` 用本次用户原文初始化 [TaskContext](agent/context.py) 的 `original_request` 和 `goal`。简单问题可以直接回答。复杂任务中，同一个模型可以单独调用内置工具 `set_task_context`，每次调用占用一轮模型决策。例如模型可提交以下参数。
 
 ```json
 {
@@ -292,23 +292,23 @@ Python 工具使用 `@tool(scope_bindings={"environment": "env"})`，类工具�
 
 | 路径 | 职责 |
 |---|---|
-| `desk/personal.py` | FastAPI 应用入口，加载配置并组装各模块。 |
-| `desk/agent/` | 原生 Python 运行内核、内置循环策略、任务状态、消息队列和事件。 |
-| `desk/plugins/` | 注册插件、加载 TOML 配置并装配内置插件和业务扩展。 |
-| `desk/evidence/` | 工具观测映射、校验接口、任务内证据登记和查询。 |
-| `desk/conversations/` | 会话 API、Cookie 校验和内存存储。 |
-| `desk/models/` | 模型配置、Chat Completions 和 Responses 协议适配。 |
-| `desk/tools/` | Python 函数与类工具、HTTP 工具、统一注册和 JSON Schema 校验。 |
-| `desk/transport/` | 模型和工具共用的 HTTP 请求与超时处理。 |
+| `personal.py` | FastAPI 应用入口，加载配置并组装各模块。 |
+| `agent/` | 原生 Python 运行内核、内置循环策略、任务状态、消息队列和事件。 |
+| `plugins/` | 注册插件、加载 TOML 配置并装配内置插件和业务扩展。 |
+| `evidence/` | 工具观测映射、校验接口、任务内证据登记和查询。 |
+| `conversations/` | 会话 API、Cookie 校验和内存存储。 |
+| `models/` | 模型配置、Chat Completions 和 Responses 协议适配。 |
+| `tools/` | Python 函数与类工具、HTTP 工具、统一注册和 JSON Schema 校验。 |
+| `transport/` | 模型和工具共用的 HTTP 请求与超时处理。 |
 
 ## Agent Core
 
-可从 [Agent](desk/agent/agent.py) 进入 [AgentRuntime](desk/agent/runtime.py)。内核在每轮调用 [Loop 策略](desk/agent/loop.py)，处理工具调用、追问和中途消息，在回答完成后取出排队的请求。每轮决策消耗一步，策略直接调用工具也计步。一个任务默认最多 8 步，追问和排队的请求共享剩余预算。每次启动、恢复或重试有 20 秒处理时间，用户等待时间不计入。
+可从 [Agent](agent/agent.py) 进入 [AgentRuntime](agent/runtime.py)。内核在每轮调用 [Loop 策略](agent/loop.py)，处理工具调用、追问和中途消息，在回答完成后取出排队的请求。每轮决策消耗一步，策略直接调用工具也计步。一个任务默认最多 8 步，追问和排队的请求共享剩余预算。每次启动、恢复或重试有 20 秒处理时间，用户等待时间不计入。
 
-下例直接使用 Python 接口。调用方提供模型和工具注册表实例，FastAPI 应用在 [personal.py](desk/personal.py) 中装配相同依赖。
+下例直接使用 Python 接口。调用方提供模型和工具注册表实例，FastAPI 应用在 [personal.py](personal.py) 中装配相同依赖。
 
 ```python
-from desk.agent import Agent
+from agent import Agent
 
 
 async def run(model, tools, text):
@@ -330,9 +330,9 @@ async def run(model, tools, text):
 
 | 扩展点 | 约定 |
 |---|---|
-| [消息与决策](desk/agent/types.py) | 模型返回 `Reply`、`Call` 或 `ToolCalls`。两种协议单轮最多接受 16 个调用，调用编号必须唯一。工具结果按请求顺序回填。`ask_user` 必须单独调用。 |
+| [消息与决策](agent/types.py) | 模型返回 `Reply`、`Call` 或 `ToolCalls`。两种协议单轮最多接受 16 个调用，调用编号必须唯一。工具结果按请求顺序回填。`ask_user` 必须单独调用。 |
 | `Hooks` | `transform_context(messages)` 返回模型所需的消息副本。`before_tool_call(call)` 返回拒绝代码或 `None`。`after_tool_call(call, result)` 返回处理后的结果。 |
-| [事件订阅](desk/agent/events.py) | 可订阅运行、轮次、消息和工具执行的开始与结束事件，以及 `waiting_input`。监听器可同步或异步，须及时返回。 |
+| [事件订阅](agent/events.py) | 可订阅运行、轮次、消息和工具执行的开始与结束事件，以及 `waiting_input`。监听器可同步或异步，须及时返回。 |
 | 增量更新 | 自定义模型异步生成器可先产生文本增量，最后产生完整决策。工具异步生成器可先产生进度字典，最后产生带 `status` 的结果。只有最终消息写入上下文。 |
 
 两种模型适配器目前都读取完整 JSON。HTTP 接口仍返回完整回复。中途控制、事件订阅和主动重试通过 Python 接口使用。会话和暂停任务保存在单进程内存中，重启后清空。

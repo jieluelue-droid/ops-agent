@@ -4,7 +4,7 @@
 
 这是一个个人维护、单人使用的通用 Agent 后端。项目负责会话、上下文、模型适配、Agent Loop、工具执行，以及后续的 Skills、MCP 接入和任务恢复。入口沿用现有 FastAPI 会话接口。运维和本地文档问答用于验证同一套 Agent 能否接入不同场景。
 
-当前 P0 通过通用会话入口运行。`order-api` 排障用例从独立测试服务获取证据，Agent 根据工具结果决定后续动作。 [会话接口](desk/conversations/routes.py) · [后端说明](BACKEND.md)
+当前 P0 通过通用会话入口运行。`order-api` 排障用例从独立测试服务获取证据，Agent 根据工具结果决定后续动作。 [会话接口](conversations/routes.py) · [后端说明](BACKEND.md)
 
 ## 独立测试服务
 

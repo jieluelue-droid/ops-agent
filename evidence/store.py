@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 from .types import Evidence, EvidenceBatch
 
 if TYPE_CHECKING:
-    from desk.agent import Call
+    from agent import Call
 
 
 class EvidenceStore:

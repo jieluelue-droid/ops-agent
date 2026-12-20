@@ -14,24 +14,24 @@
 
 | 阅读顺序 | 入口 | 主要职责 |
 | --- | --- | --- |
-| 1 | [应用入口](desk/personal.py) 和 [插件装配](desk/plugins/profile.py) | 按 TOML 选择已注册插件，为每个新任务创建独立 Agent。 |
-| 2 | [会话路由](desk/conversations/routes.py) | `deliver()` 检查消息编号，决定复用已有回复、恢复追问或启动新任务。 |
-| 3 | [Agent](desk/agent/agent.py) | `prompt()` 启动任务，`resume()` 回答追问，`continue_run()` 重试符合条件的失败请求。 |
-| 4 | [运行内核](desk/agent/runtime.py) 和 [循环策略](desk/agent/loop.py) | 插件决定下一步。内核检查预算、分发模型和工具调用、处理追问和后续请求。 |
-| 5 | [模型配置](desk/models/config.py) | 选择 Chat Completions 或 Responses 适配器。协议差异由模型层处理。 |
-| 6 | [工具注册表](desk/tools/registry.py) | 向模型提供工具说明，校验参数，执行注册的 Python 或 HTTP 工具并返回结果。 |
-| 7 | [任务状态](desk/agent/types.py) 和 [事件](desk/agent/events.py) | 保存消息、步数和轨迹，通知订阅者模型与工具的执行进度。 |
+| 1 | [应用入口](personal.py) 和 [插件装配](plugins/profile.py) | 按 TOML 选择已注册插件，为每个新任务创建独立 Agent。 |
+| 2 | [会话路由](conversations/routes.py) | `deliver()` 检查消息编号，决定复用已有回复、恢复追问或启动新任务。 |
+| 3 | [Agent](agent/agent.py) | `prompt()` 启动任务，`resume()` 回答追问，`continue_run()` 重试符合条件的失败请求。 |
+| 4 | [运行内核](agent/runtime.py) 和 [循环策略](agent/loop.py) | 插件决定下一步。内核检查预算、分发模型和工具调用、处理追问和后续请求。 |
+| 5 | [模型配置](models/config.py) | 选择 Chat Completions 或 Responses 适配器。协议差异由模型层处理。 |
+| 6 | [工具注册表](tools/registry.py) | 向模型提供工具说明，校验参数，执行注册的 Python 或 HTTP 工具并返回结果。 |
+| 7 | [任务状态](agent/types.py) 和 [事件](agent/events.py) | 保存消息、步数和轨迹，通知订阅者模型与工具的执行进度。 |
 
 ### 修改时要保留的行为
 
 - 同一会话中，同编号同内容的消息重发时复用结果。同编号不同内容返回 HTTP 409。不要重复执行已完成的工具调用。
 - `ask_user` 必须单独调用。用户补充信息后沿用原任务编号、已有工具结果和剩余步数。会话及暂停任务保存在进程内存中，重启后清空。
-- [TaskContext](desk/agent/context.py) 独立保存当前请求、目标、范围及来源。模型按需单独调用 `set_task_context`。受限工具用 `scope_bindings` 声明范围字段和参数的映射，执行时只认可宿主解析或用户确认的值。新任务和排队追加的请求不继承旧范围。详见 [后端说明](BACKEND.md#按需建立任务上下文)。
+- [TaskContext](agent/context.py) 独立保存当前请求、目标、范围及来源。模型按需单独调用 `set_task_context`。受限工具用 `scope_bindings` 声明范围字段和参数的映射，执行时只认可宿主解析或用户确认的值。新任务和排队追加的请求不继承旧范围。详见 [后端说明](BACKEND.md#按需建立任务上下文)。
 - `steer()` 在下一次推理前补充要求，`follow_up()` 在当前回答完成后追加请求，`abort()` 请求取消。取消无法撤销已发生的外部操作。
 - 只注册可信的只读工具。`read_only` 是注册声明，无法限制 Python 函数实际访问的资源。工具返回的内容按数据处理。
 - 工具结果必须与调用编号配对。并行执行时仍按原始调用顺序回填。任一工具要求串行时，整批串行执行。
-- 按 [插件接口](desk/agent/contracts.py) 开发业务扩展，通过宿主显式注册。Loop、上下文、技能和证据插件按请求创建，追问和重试复用原实例。插件在进程内运行，只注册可信代码。
-- [证据管理](BACKEND.md#证据管理) 默认关闭。启用 `evidence = "memory"` 后，内核按调用顺序编号，观测按实际完成时间记录采集时间。未接入业务校验的观测为 `unverified`。业务适配和校验通过 [统一接口](desk/evidence/types.py) 接入。
+- 按 [插件接口](agent/contracts.py) 开发业务扩展，通过宿主显式注册。Loop、上下文、技能和证据插件按请求创建，追问和重试复用原实例。插件在进程内运行，只注册可信代码。
+- [证据管理](BACKEND.md#证据管理) 默认关闭。启用 `evidence = "memory"` 后，内核按调用顺序编号，观测按实际完成时间记录采集时间。未接入业务校验的观测为 `unverified`。业务适配和校验通过 [统一接口](evidence/types.py) 接入。
 
 ## 本地运行与验证
 
@@ -39,7 +39,7 @@
 
 ```powershell
 uv sync --locked
-.\.venv\Scripts\python.exe -m uvicorn desk.personal:create_app --factory --host 127.0.0.1 --port 8765
+.\.venv\Scripts\python.exe -m uvicorn personal:create_app --factory --host 127.0.0.1 --port 8765
 ```
 
 默认读取 [插件配置](config/agent.toml)，用 `AGENT_PROFILE` 切换配置文件。默认模型插件读取 [模型配置](config/model.toml)，填写完整请求地址和模型 ID。按 `api_key_env` 指定的环境变量名提供密钥。省略 `api` 时，路径以 `/responses` 结尾的地址使用 Responses，其余使用 Chat Completions。HTTP 工具通过 `AGENT_P0_TOOLS` 和 `AGENT_P0_TOOL_URL` 配置。详见 [后端说明](BACKEND.md#按业务选择插件)。

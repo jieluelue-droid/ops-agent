@@ -6,7 +6,7 @@ from collections.abc import Callable, Iterable
 from copy import deepcopy
 from typing import Protocol
 
-from desk.tools import AgentTool
+from tools import AgentTool
 
 
 class ToolProvider(Protocol):
