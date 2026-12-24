@@ -20,6 +20,9 @@ dependencies = [
 ]
 
 [dependency-groups]
+ui = [
+    "streamlit>=1.55,<2",
+]
 dev = [
     "httpx2>=2.16,<3",
     "pytest>=8,<10",

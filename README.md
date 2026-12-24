@@ -1,4 +1,4 @@
-# 通用 Agent 后端
+# 通用 Agent
 
 项目面向企业生产环境开发。原生 Python 异步 [Agent Core](agent/agent.py) 支持多轮会话、外部模型、[Skills](BACKEND.md#按需使用-skills) 以及统一注册的 [Python、HTTP](BACKEND.md#自定义工具) 和 [MCP 工具](BACKEND.md#接入-mcp-工具)。默认不附带业务技能，不连接 MCP 服务。
 
@@ -13,5 +13,18 @@ uv run uvicorn personal:create_auth_app --factory --host 127.0.0.1 --port 8765
 ```
 
 打开 [Swagger](http://127.0.0.1:8765/docs) 即可测试。平台配置好[默认模型](config/model.toml)后，把上面的入口换成 `personal:create_app` 即可使用模型选择、助手管理和会话接口。
+
+## Streamlit 交互界面
+
+完成[数据库初始化](sql/README.md)并按[后端说明](BACKEND.md)设置模型密钥后，在项目根目录分别打开两个终端。已有后端时只需执行第二条命令。
+
+```powershell
+uv run uvicorn personal:create_app --factory --host 127.0.0.1 --port 8765
+uv run --group ui streamlit run streamlit_app.py
+```
+
+打开 [http://127.0.0.1:8501](http://127.0.0.1:8501)，注册并登录。左侧切换空间，右侧选择助手和模型，输入消息即可开始。每条回复下方可展开任务详情。管理入口随角色变化。使用 `personal:create_auth_app` 时只能操作账号、空间和成员，聊天和助手管理需要完整后端。
+
+最近对话列表仅保留在当前页面会话。刷新前可复制侧栏的会话编号，重新登录后按编号打开。后端重启会清空对话。后端地址默认是 `http://127.0.0.1:8765`，可在启动前端前设置 `$env:OPS_AGENT_API_URL` 指向可信服务。
 
 [运行说明](BACKEND.md) · [插件配置](config/agent.toml) · [开发业务插件](BACKEND.md#开发业务插件) · [MVP 与迭代路线](docs/个人Agent-MVP与迭代路线.md)
