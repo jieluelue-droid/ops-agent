@@ -6,11 +6,11 @@ import inspect
 import httpx
 
 
-async def apost_json(url, payload, timeout, *, headers=None, transport=None):
-    """在限定时间内发送 JSON 请求，检查 HTTP 状态，并确认返回内容是一个 JSON 对象。"""
+async def apost_json(url, payload, timeout, *, headers=None, transport=None, trust_env=False):
+    """限时发送 JSON 并校验响应。仅在调用方明确启用时读取环境代理和证书设置。"""
     async with asyncio.timeout(timeout):
         async with httpx.AsyncClient(
-            transport=transport, follow_redirects=False, trust_env=False
+            transport=transport, follow_redirects=False, trust_env=trust_env
         ) as client:
             response = await client.post(url, json=payload, headers=headers, timeout=timeout)
             response.raise_for_status()

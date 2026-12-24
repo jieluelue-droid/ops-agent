@@ -33,9 +33,10 @@ class ModelClient(ABC):
         parallel_tool_calls=False,
         max_tokens=None,
         request_timeout_seconds=None,
+        trust_env=False,
         post=apost_json,
     ):
-        """保存模型地址、鉴权信息、生成参数和超时设置，供后续每次请求使用。"""
+        """保存模型连接和生成参数，按模型决定是否使用环境代理和证书设置。"""
         self.url = url
         self.model = model
         self.headers = {"Authorization": f"Bearer {token}"} if token else {}
@@ -43,6 +44,7 @@ class ModelClient(ABC):
         self.parallel_tool_calls = parallel_tool_calls
         self.max_tokens = max_tokens
         self.request_timeout_seconds = request_timeout_seconds
+        self.trust_env = trust_env
         self.post = post
 
     def decide(self, messages, tools, timeout):
@@ -74,10 +76,13 @@ class ModelClient(ABC):
         return result
 
     async def complete(self, messages, tools, timeout):
-        """普通响应把用量与决策一同返回，避免多个会话共用可变计数。"""
+        """内置传输按模型配置联网，自定义传输沿用原参数，决策和用量一起返回。"""
         payload, timeout = self._request(messages, tools, timeout)
         try:
-            body = await send_request(self.post, self.url, payload, timeout, headers=self.headers)
+            if self.post is apost_json:
+                body = await apost_json(self.url, payload, timeout, headers=self.headers, trust_env=self.trust_env)
+            else:
+                body = await send_request(self.post, self.url, payload, timeout, headers=self.headers)
         except (TimeoutError, httpx.TimeoutException) as exc:
             raise ModelError("model_timeout") from exc
         except httpx.HTTPError as exc:
@@ -90,7 +95,7 @@ class ModelClient(ABC):
             raise ModelError("model_protocol") from exc
 
     async def astream(self, messages, tools, timeout):
-        """实时读取远程文字。只支持 JSON 的传输仍可一次性返回完整决策。"""
+        """按普通请求的网络设置读取流式回复，自定义 JSON 传输仍可一次性返回决策。"""
         if self.post is not apost_json:
             result, counts = await self.complete(messages, tools, timeout)
             if counts:
@@ -104,7 +109,7 @@ class ModelClient(ABC):
         try:
             async with (
                 asyncio.timeout(timeout),
-                httpx.AsyncClient(follow_redirects=False, trust_env=False) as client,
+                httpx.AsyncClient(follow_redirects=False, trust_env=self.trust_env) as client,
                 client.stream("POST", self.url, headers=self.headers, json=payload, timeout=timeout) as response,
             ):
                 response.raise_for_status()

@@ -16,6 +16,7 @@
 | `url` | 完整的请求地址。程序不会自动添加或替换接口路径。 |
 | `name` | 请求中的模型 ID。 |
 | `api_key_env` | 存放 API Key 的环境变量名，默认是 `AGENT_MODEL_API_KEY`。无需鉴权的服务可省略。 |
+| `trust_env` | 省略时为 `false`。当前 [model.toml](config/model.toml) 设为 `true`，该模型的普通和流式请求均使用 HTTPX 的环境代理及证书设置。可通过 `HTTPS_PROXY` 指定代理，`NO_PROXY` 指定直连地址。Windows 上未设置代理环境变量时可使用系统代理。HTTP 工具和 MCP 独立配置。 |
 | `temperature`、`max_tokens` | 可选的采样温度和最大输出 token 数。若模型不接受温度参数，请删除 `temperature`。Responses 请求会把 `max_tokens` 转为 `max_output_tokens`。 |
 | `request_timeout_seconds` | 单次模型请求的超时秒数，仍受本轮剩余时间预算约束。 |
 | `parallel_tool_calls` | 可选，默认 `false`。设为 `true` 后向模型声明支持并行工具调用，并允许同批只读工具并发执行。 |
