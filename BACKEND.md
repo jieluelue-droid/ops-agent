@@ -6,9 +6,9 @@
 
 首次运行或更新依赖后，在项目根目录执行 `uv sync --locked`。默认不附带业务技能，MCP 需要显式配置。当前会话和证据留在进程内，重启后清空。Milvus 暂缓。
 
-数据库使用 PostgreSQL 18、SQLAlchemy 2.x 和 asyncpg。新环境按 [建库与迁移说明](sql/README.md) 完成首次初始化。已有项目库执行 `uv run alembic upgrade head` 即可应用新增版本。FastAPI 生命周期管理连接池，启动时不自动建表。默认连接地址、账号和超时见 [数据库配置](config/database.toml)。密码从环境或 PostgreSQL 密码文件读取。
+数据库使用 PostgreSQL 18、SQLAlchemy 2.x 和 asyncpg。新环境按 [建库与迁移说明](sql/README.md) 完成首次初始化。从 `0001_initial` 升级的环境需要先创建认证账号，再执行 `uv run alembic upgrade head`。FastAPI 生命周期管理连接池，启动时不自动建表。默认连接地址、账号和超时见 [数据库配置](config/database.toml)。密码从环境或 PostgreSQL 密码文件读取。
 
-应用通过 `request.state.database.transaction(identity)` 开启短事务。认证层需先提供包含用户、企业和成员 ID 的 [TenantContext](database/tenant.py)。现有会话 Cookie 仍只识别内存里的会话创建者，不能当作企业成员凭据。
+用户认证使用独立的数据库连接池。需要访问租户内业务表时，服务端还要核实成员关系，再将用户、企业和成员 ID 组成 [TenantContext](database/tenant.py)，通过 `request.state.database.transaction(identity)` 开启短事务。当前注册不创建企业或分配角色。
 
 | 模型配置项 | 用途 |
 |---|---|
@@ -39,6 +39,41 @@ request_timeout_seconds = 15
 ```powershell
 .\.venv\Scripts\python.exe -m uvicorn personal:create_app --factory --host 127.0.0.1 --port 8765
 ```
+
+## 用户认证
+
+完整 Agent 已包含认证接口。只验证用户认证时，在项目根目录使用下方命令，无需模型 API Key。两种入口选择一个运行即可。PyCharm 的模块名称填 `uvicorn`，参数填 `personal:create_auth_app --factory --host 127.0.0.1 --port 8765`。
+
+```powershell
+uv run uvicorn personal:create_auth_app --factory --host 127.0.0.1 --port 8765
+```
+
+打开 [Swagger](http://127.0.0.1:8765/docs)，按顺序展开接口，点击 **Try it out**，填写参数后执行。使用自己的邮箱和新密码。邮箱会去掉首尾空格并统一大小写。当前只校验邮箱格式，不发送验证邮件。
+
+| 顺序 | 接口 | 输入与结果 |
+| --- | --- | --- |
+| 1 | `POST /auth/register` | JSON 包含 `email`、`password`、可选的 `display_name`。注册密码 12 至 128 个字符，不能全为空白。返回 201 和用户资料，仍需登录。 |
+| 2 | `POST /auth/login` | JSON 只传 `email` 和 `password`。成功返回 200 和用户资料，浏览器自动保存 `ops_session`。 |
+| 3 | `GET /auth/me` | 无需参数，返回当前用户的 `id`、`email`、`display_name`。 |
+| 4 | `POST /auth/logout` | 无需参数，撤销本次登录并清除 Cookie。重复退出均返回 204。此时再次查询 `/auth/me` 返回 401。 |
+
+浏览器中保持使用同一个主机名，避免在 `localhost` 与 `127.0.0.1` 之间切换。不需要手动复制令牌。使用 API 客户端时启用 Cookie 管理。完整服务可以在第 3 步后调用 [会话 API](#会话-api)。没有登录时会话接口返回 401，访问其他账号的会话返回 404。旧版匿名 Cookie 无法登录。
+
+重复注册返回 409，登录密码错误、账号不存在或停用统一返回 401。校验失败返回 422，认证存储不可用返回 503。限流时返回 429，按 `Retry-After` 指定的秒数稍后重试。注册默认开放，可按部署要求关闭。
+
+密码通过 Argon2id 加盐哈希。每次登录会替换当前浏览器原有的登录令牌，数据库只保存令牌摘要。退出不会影响其他设备。停用账号或替换密码哈希会撤销原有登录，恢复账号不会恢复旧登录。用户登录状态可以跨服务重启保留，对话数据仍保存在当前进程内。
+
+| 环境变量 | 默认值 | 作用 |
+| --- | --- | --- |
+| `AGENT_AUTH_ALLOW_REGISTRATION` | `true` | 控制是否开放注册，不影响已有账号登录。 |
+| `AGENT_AUTH_SESSION_TTL_SECONDS` | `2592000` | 登录固定有效期为 30 天，访问不会自动续期。 |
+| `AGENT_AUTH_COOKIE_SECURE` | `false` | HTTPS 总是设置 Secure。生产环境设为 `true`，拒绝明文 HTTP 的认证和会话请求。 |
+| `AGENT_AUTH_WINDOW_SECONDS` | `60` | 多进程共享的注册、登录计数窗口。 |
+| `AGENT_AUTH_REGISTRATION_LIMIT` | `10` | 每个来源地址在窗口内的注册请求上限。 |
+| `AGENT_AUTH_LOGIN_LIMIT`、`AGENT_AUTH_IP_LOGIN_LIMIT` | `10`、`60` | 每个邮箱和每个来源地址在窗口内的登录请求上限，成功请求也计入。 |
+| `AGENT_AUTH_HASH_CONCURRENCY` | `2` | 每个进程同时执行的密码哈希与校验任务上限。 |
+
+登录 Cookie 使用 `HttpOnly` 和 `SameSite=Strict`。浏览器写入请求须同源。通过反向代理部署时保留原始 Host，只允许可信代理转发协议和客户端地址。生产环境需要 HTTPS、独立强密码和受控的注册策略。不要在日志里记录请求体、Cookie 或密码。
 
 ## 按业务选择插件
 
@@ -238,7 +273,7 @@ read_only_tools = ["lookup"]
 
 ### 验证与错误处理
 
-从 [Swagger](http://127.0.0.1:8765/docs) 新建会话并发送请求。查看回复的 `trace`。技能加载成功时包含 `tool="load_skill"`、`skill` 和 `status="ok"`。外部工具成功时包含对应的 `mcp_...` 工具名。模型可能直接回答，未出现对应轨迹表示本次没有执行该工具。
+从完整服务的 [Swagger](http://127.0.0.1:8765/docs) 登录、新建会话并发送请求。查看回复的 `trace`。技能加载成功时包含 `tool="load_skill"`、`skill` 和 `status="ok"`。外部工具成功时包含对应的 `mcp_...` 工具名。模型可能直接回答，未出现对应轨迹表示本次没有执行该工具。
 
 首次需要工具时才握手并分页发现，纯文本的 `single_turn` 不连接 MCP。服务通过 `/health` 检查只表明 Agent 进程可用。同次执行的多轮工具调用复用连接。暂停、失败、取消和执行结束时释放连接，恢复、模型重试、追加问题和其他会话会重新连接。连接和调用受任务剩余时间约束，单个服务的发现和单次调用各自还受 `timeout_seconds` 限制。
 
@@ -432,7 +467,8 @@ Python 工具使用 `@tool(scope_bindings={"environment": "env"})`，类工具�
 | `plugins/skills/`、`skills/` | 前者发现、加载可信技能，后者为默认的技能接入目录。 |
 | `plugins/mcp/` | 校验服务配置、隔离连接、发现经授权的只读工具并适配调用结果。 |
 | `evidence/` | 工具观测映射、校验接口、任务内证据登记和查询。 |
-| `conversations/` | 会话 API、Cookie 校验和内存存储。 |
+| `auth/` | 全局账号、密码哈希、登录撤销、身份校验和频率限制。 |
+| `conversations/` | 已登录用户的会话 API、归属检查和内存存储。 |
 | `database/` | PostgreSQL 配置、异步连接池、事务、租户身份检查、ORM 映射和 Alembic 迁移。 |
 | `sql/` | 每个模块的建表或增量脚本、授权策略及回退脚本。 |
 | `models/` | 模型配置、Chat Completions 和 Responses 协议适配。 |
@@ -480,8 +516,8 @@ async def run(model, tools, text):
 | 接口 | 用途 |
 |---|---|
 | GET `/health` | 仅探测服务进程。 |
-| GET `/ready` | 验证数据库连接、应用角色、租户表的强制行级安全和迁移版本。成功返回 200，否则返回 503。 |
-| POST `/conversations` | 创建会话，保留响应中的会话 cookie。 |
+| GET `/ready` | 验证业务与认证连接、角色、租户表的强制行级安全和迁移版本。成功返回 200，否则返回 503。 |
+| POST `/conversations` | 使用已有登录 Cookie 创建归当前账号所有的会话。 |
 | POST `/conversations/{cid}/messages` | 用 `message_id` 和 `text` 发消息。同编号同内容重发时返回已记录的回复。 |
 | GET `/conversations/{cid}` | 查询当前会话的对话历史。 |
 | GET `/conversations/{cid}/tasks/{task}` | 查看任务最近的回复和执行轨迹。 |

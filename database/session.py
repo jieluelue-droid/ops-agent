@@ -9,11 +9,34 @@ from alembic.config import Config
 from alembic.script import ScriptDirectory
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, async_sessionmaker
 
 from .config import ROOT, DatabaseSettings
 from .engine import UnsafeDatabaseRole, create_engine
 from .tenant import TenantContext, bind_tenant
+
+# 对应 sql/008_auth.sql。就绪探测逐列核对完整授权，正常请求只检查连接的角色边界。
+_AUTH_READY = text("""
+    SELECT NOT EXISTS (
+        SELECT FROM (VALUES
+            ('agent.users', 'SELECT', 'id,email_normalized,display_name,status,password_hash'),
+            ('agent.users', 'INSERT', 'email_normalized,display_name,password_hash'),
+            ('agent.users', 'UPDATE', 'last_login_at,updated_at,password_hash'),
+            ('agent.login_sessions', 'SELECT', 'id,user_id,token_hash,expires_at,revoked_at,last_seen_at'),
+            ('agent.login_sessions', 'INSERT', 'user_id,token_hash,expires_at,last_seen_at'),
+            ('agent.login_sessions', 'UPDATE', 'revoked_at,last_seen_at,updated_at')
+        ) AS required(relation, action, fields)
+        CROSS JOIN LATERAL string_to_table(fields, ',') AS field(name)
+        WHERE has_column_privilege(current_user, relation, name, action) IS NOT TRUE
+    ) AND NOT EXISTS (
+        SELECT FROM unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE']) AS required(action)
+        WHERE has_table_privilege(current_user, 'agent.auth_rate_limits', action) IS NOT TRUE
+    )
+""")
+
+
+class AuthenticationUnavailable(RuntimeError):
+    """认证存储不可用，调用方不能把基础设施异常当成凭据错误。"""
 
 
 @cache
@@ -29,12 +52,28 @@ class Database:
     def __init__(self, settings: DatabaseSettings):
         """禁止事务外隐式发起 SQL，也禁止复用已经离开作用域的旧会话。"""
         self.engine = create_engine(settings)
+        self._auth_engine = create_engine(settings, authentication=True)
         self._sessions = async_sessionmaker(
             self.engine,
             expire_on_commit=False,
             autobegin=False,
             close_resets_only=False,
         )
+
+    @asynccontextmanager
+    async def authentication(self) -> AsyncIterator[AsyncConnection]:
+        """仅供认证模块在选定租户前访问全局账号，关闭时自动提交或回滚。"""
+        try:
+            async with self._auth_engine.begin() as connection:
+                yield connection
+        except (
+            OSError,
+            SQLAlchemyError,
+            asyncpg.PostgresError,
+            asyncpg.InterfaceError,
+            UnsafeDatabaseRole,
+        ) as exc:
+            raise AuthenticationUnavailable(type(exc).__name__) from exc
 
     @asynccontextmanager
     async def transaction(self, identity: TenantContext) -> AsyncIterator[AsyncSession]:
@@ -44,11 +83,14 @@ class Database:
             yield session
 
     async def ready(self) -> bool:
-        """验证应用可以读取已迁移到当前版本的数据库，不创建表、不改变数据。"""
+        """核对业务库迁移版本和认证连接权限，不写入数据。"""
         try:
             async with self.engine.connect() as connection:
                 result = await connection.execute(text("SELECT version_num FROM agent.alembic_version"))
-                return result.scalar_one_or_none() == _head_revision()
+                if result.scalar_one_or_none() != _head_revision():
+                    return False
+            async with self._auth_engine.connect() as connection:
+                return await connection.scalar(_AUTH_READY) is True
         except (
             OSError,
             SQLAlchemyError,
@@ -59,5 +101,8 @@ class Database:
             return False
 
     async def close(self) -> None:
-        """在应用退出时释放连接池中的空闲连接。"""
-        await self.engine.dispose()
+        """服务关闭时释放两个连接池。"""
+        try:
+            await self._auth_engine.dispose()
+        finally:
+            await self.engine.dispose()

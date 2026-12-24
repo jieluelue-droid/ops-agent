@@ -78,3 +78,17 @@ class LoginSession(MutableRecord, Base):
     expires_at: Mapped[datetime]
     revoked_at: Mapped[datetime | None]
     last_seen_at: Mapped[datetime | None]
+
+
+class AuthRateLimit(MutableRecord, Base):
+    """登录和注册在多个进程间共享的短期限流窗口。"""
+
+    __tablename__ = "auth_rate_limits"
+    __table_args__ = (
+        CheckConstraint("attempts > 0"),
+        Index("auth_rate_limits_expiry", "expires_at"),
+    )
+
+    bucket_hash: Mapped[str] = mapped_column(unique=True)
+    attempts: Mapped[int]
+    expires_at: Mapped[datetime]

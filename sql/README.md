@@ -1,10 +1,10 @@
 # PostgreSQL 建库与迁移
 
-项目使用 PostgreSQL 18。默认连接本机 `127.0.0.1:5432` 的 `ops_agent` 库，业务表位于 `agent` 模式。FastAPI 按需打开连接，启动时不执行 DDL。当前会话 API 仍使用内存存储。
+项目使用 PostgreSQL 18。默认连接本机 `127.0.0.1:5432` 的 `ops_agent` 库，业务表位于 `agent` 模式。FastAPI 按需打开连接，启动时不执行 DDL。账号和登录会话已入库，Agent 对话内容仍保存在进程内。
 
 ## 已初始化的开发机
 
-在项目根目录执行以下命令。重复运行 `upgrade head` 只会应用尚未执行的版本。
+在已创建三个专用角色的环境中，进入项目根目录执行以下命令。重复运行 `upgrade head` 只会应用尚未执行的版本。只有首版两个角色的旧环境，先按下一节说明单独执行 `bootstrap_auth.psql`。
 
 ```powershell
 uv sync --locked
@@ -13,20 +13,24 @@ uv run alembic upgrade head
 uv run alembic check
 ```
 
-启动方式和模型配置见 [后端说明](../BACKEND.md#启动与配置)。服务启动后，`GET /health` 检查进程，`GET /ready` 检查应用账号能否使用数据库及迁移版本是否匹配。就绪时返回 HTTP 200，数据库不可用或版本不符时返回 503。
+启动方式和模型配置见 [后端说明](../BACKEND.md#启动与配置)。服务启动后，`GET /health` 检查进程，`GET /ready` 检查业务和认证账号能否使用数据库及迁移版本是否匹配。就绪时返回 HTTP 200，数据库不可用或版本不符时返回 503。
 
-## 首次部署到全新实例
+## 首次部署与旧库升级
 
-只在没有同名项目库和角色的新实例执行 [bootstrap.psql](bootstrap.psql)。管理员负责建库和创建受限账号，脚本遇到同名对象即停止。脚本通过 psql 的 `\password` 分别提示设置两个密码。生产部署为两个角色使用不同的强凭据。
+只在没有同名项目库和角色的新实例执行 [bootstrap.psql](bootstrap.psql)。已有 `ops_agent` 库的环境跳过第一次建库。管理员在项目数据库中另行执行 [bootstrap_auth.psql](bootstrap_auth.psql) 一次，创建认证账号。脚本遇到同名对象即停止，通过 psql 的 `\password` 提示输入各自的密码。生产部署为三个角色使用不同的强凭据。
 
 ```powershell
 $psql = "$env:LOCALAPPDATA\Programs\PostgreSQL\18\bin\psql.exe"
 $env:PGCLIENTENCODING = "UTF8"
+# 只在新实例建库
 & $psql -X -h 127.0.0.1 -p 5432 -U postgres -d postgres -f sql/bootstrap.psql
+# 只在尚未创建认证角色时执行，新实例和首版旧库均适用
+& $psql -X -h 127.0.0.1 -p 5432 -U postgres -d ops_agent -f sql/bootstrap_auth.psql
 ```
 
 - `ops_agent_migrator` 拥有 `agent` 模式和其中的表，负责 Alembic 迁移。它没有创建数据库、管理角色或绕过行级安全的权限。
 - `ops_agent_app` 供 FastAPI 使用。它没有建表权限，不能直接读取用户密码或登录会话。成员与资源只读，运行数据按需读写，审计仅追加，管理员和所有者可以查询本企业的审计记录。
+- `ops_agent_auth` 供 [认证模块](../auth/service.py) 使用，按列访问账号和登录会话，独立维护短期计数。没有对话访问和成员管理权限。
 - 默认角色名与授权脚本配套。使用自定义登录名时，同步分配对应的权限。生产环境为应用和迁移分别提供凭据，应用进程无需持有迁移密码。
 
 连接选项见 [config/database.toml](../config/database.toml)。构造参数优先于 `AGENT_DB_*` 环境变量，环境变量优先于项目根目录的本地 `.env` 和 TOML。建议只在环境变量或 PostgreSQL 密码文件中提供凭据。Windows 默认密码文件是当前用户的 `%APPDATA%\postgresql\pgpass.conf`，条目按主机、端口、数据库和账号匹配。凭据文件要限制为当前用户可读。
@@ -35,13 +39,15 @@ $env:PGCLIENTENCODING = "UTF8"
 | --- | --- |
 | `AGENT_DB_HOST`、`AGENT_DB_PORT`、`AGENT_DB_NAME` | PostgreSQL 主机、端口、数据库名 |
 | `AGENT_DB_USER`、`AGENT_DB_PASSWORD` | 应用账号和密码 |
+| `AGENT_DB_AUTH_USER`、`AGENT_DB_AUTH_PASSWORD` | 独立认证账号和密码 |
+| `AGENT_DB_AUTH_POOL_SIZE` | 每个工作进程的认证连接数上限，默认 3，不额外溢出 |
 | `AGENT_DB_MIGRATION_USER`、`AGENT_DB_MIGRATION_PASSWORD` | 迁移账号和密码 |
 | `AGENT_DB_SSL` | 本机默认 prefer。远程生产环境建议配置信任证书并使用 verify-full |
 | `AGENT_DB_POOL_SIZE`、`AGENT_DB_MAX_OVERFLOW` | 每个工作进程的常驻连接上限和额外连接上限。默认分别为 5 和 5 |
 | `AGENT_DB_POOL_TIMEOUT`、`AGENT_DB_POOL_RECYCLE` | 等待连接和连接回收时间，单位为秒 |
 | `AGENT_DB_CONNECT_TIMEOUT`、`AGENT_DB_COMMAND_TIMEOUT` | 建立连接和执行业务 SQL 的超时秒数 |
 
-配置好凭据后执行上方的 `uv run alembic upgrade head` 和 `uv run alembic check`。首次迁移创建 17 张业务表、一个用于校验账号状态的视图和 Alembic 管理的版本表。
+配置好凭据后执行上方的 `uv run alembic upgrade head` 和 `uv run alembic check`。当前共 18 张业务表、一个用于校验账号状态的视图和 Alembic 管理的版本表。连接数预算按每进程的业务常驻、溢出和认证池相加计算，默认上限共 13 个。
 
 ## 表结构与版本记录
 
@@ -54,12 +60,13 @@ $env:PGCLIENTENCODING = "UTF8"
 | [005_audit.sql](005_audit.sql) | audit_logs |
 | [006_tenant_isolation.sql](006_tenant_isolation.sql) | 租户、会话和审计的行级安全策略 |
 | [007_runtime_access.sql](007_runtime_access.sql) | active_user 视图、有效账号检查和运行权限 |
+| [008_auth.sql](008_auth.sql) | auth_rate_limits、身份列级授权、停用账号或修改密码哈希时撤销登录 |
 
-[首版迁移](../database/migrations/versions/0001_initial.py) 按固定顺序在同一事务执行以上文件。不要再逐个运行这些脚本。迁移失败后先排查原因，修复后重试。首版的[回退脚本](rollback/0001_initial.sql)只允许回退空库，不能替代备份与数据恢复。
+[首版迁移](../database/migrations/versions/0001_initial.py) 执行 001 到 007，[认证迁移](../database/migrations/versions/0002_auth.py) 执行 008。由 Alembic 维护版本，避免逐个运行这些脚本。迁移失败后先排查原因，修复后重试。[回退认证](rollback/0002_auth.sql) 会撤销全部登录并丢弃限流计数，保留用户和登录历史。首版的[回退脚本](rollback/0001_initial.sql)只允许回退空库，不能替代备份与数据恢复。
 
 **每次新增表或字段必须同步更新本目录。**
 
-1. 保留已发布脚本，新增按编号排列的模块增量文件，例如 `008_conversations_add_summary.sql`，同步更新 [ORM 模型](../database/models/)。
+1. 保留已发布脚本，新增按编号排列的模块增量文件，例如 `009_conversations_add_summary.sql`，同步更新 [ORM 模型](../database/models/)。
 2. 用 `uv run alembic revision -m "add conversation summary"` 创建版本。在 `upgrade()` 中调用 `database.migrations.sql.execute_file` 执行这个文件，明确回退方案。不要在脚本中手写 `BEGIN` 或 `COMMIT`。
 3. 新业务表需要租户复合外键、索引、行级安全策略和最小授权。先在独立测试库验证升级、回滚和权限，再执行正式迁移。使用 `uv run alembic upgrade head --sql` 可离线审阅完整 SQL。用 `uv run alembic check` 比较 ORM 与表结构，单独测试策略和授权。
 
@@ -94,15 +101,15 @@ FastAPI 路由通过 `request.state.database` 取得该应用的连接池。事�
 
 在保留本地 `tests/` 的工作副本中，执行 `uv run pytest -q tests/test_database.py` 可检查配置、映射、离线迁移和数据库不可用时的就绪响应。
 
-真实 PostgreSQL 联调使用单独的临时库。仅在专用的本地测试终端提供 `OPS_AGENT_TEST_ADMIN_PASSWORD`、`AGENT_DB_MIGRATION_PASSWORD` 和 `AGENT_DB_PASSWORD`，或配置能够匹配临时库的 PostgreSQL 密码文件。管理员凭据只供测试进程建立和清理临时库使用。不要在应用中设置测试开关或管理员凭据。
+真实 PostgreSQL 联调使用单独的临时库。仅在专用的本地测试终端提供 `OPS_AGENT_TEST_ADMIN_PASSWORD`、`AGENT_DB_MIGRATION_PASSWORD`、`AGENT_DB_AUTH_PASSWORD` 和 `AGENT_DB_PASSWORD`，或配置能够匹配临时库的 PostgreSQL 密码文件。管理员凭据只供测试进程建立和清理临时库使用。不要在应用中设置测试开关或管理员凭据。
 
 ```powershell
 $env:OPS_AGENT_TEST_PG = "1"
 try {
-    uv run pytest -q tests/test_postgres.py
+    uv run pytest -q tests/test_postgres.py tests/test_auth_postgres.py
 } finally {
     Remove-Item -LiteralPath Env:OPS_AGENT_TEST_PG
 }
 ```
 
-上述测试在本机 5432 端口创建随机命名的 `ops_agent_check_*` 临时库，使用真实的迁移和应用角色，验证升级失败回滚、数据保护、租户隔离、审计和连接复用。结束后只清理本次创建的测试库。
+上述测试在本机 5432 端口创建随机命名的 `ops_agent_check_*` 临时库，使用实际的迁移、业务和认证角色，验证迁移回滚、租户隔离、登录与撤销、认证权限、审计和连接复用。结束后只清理本次创建的测试库。

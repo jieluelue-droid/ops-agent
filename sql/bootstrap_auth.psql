@@ -1,0 +1,21 @@
+-- 管理员连接已经初始化好的 ops_agent 库执行一次，随后用迁移账号升级。
+-- 授权范围由 008_auth.sql 控制，认证进程不能使用业务、迁移或管理员账号。
+\set ON_ERROR_STOP on
+BEGIN;
+DO $guard$
+BEGIN
+    IF current_database() <> 'ops_agent' OR to_regnamespace('agent') IS NULL THEN
+        RAISE EXCEPTION 'Initialize the ops_agent database and agent schema first';
+    END IF;
+    IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'ops_agent_auth') THEN
+        RAISE EXCEPTION 'ops_agent_auth already exists; nothing changed';
+    END IF;
+END
+$guard$;
+
+CREATE ROLE ops_agent_auth LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+SET LOCAL password_encryption = 'scram-sha-256';
+\password ops_agent_auth
+GRANT CONNECT ON DATABASE ops_agent TO ops_agent_auth;
+ALTER ROLE ops_agent_auth IN DATABASE ops_agent SET search_path = agent;
+COMMIT;

@@ -10,6 +10,7 @@
 - 持久化使用本机 PostgreSQL 18、SQLAlchemy 异步会话和 asyncpg，不引入 SQLite。数据库基础设施已接入，当前会话和证据仍在内存中。Milvus 暂缓。接入新服务前先检查本机状态，未安装或无法确认时先告知用户。
 - 每次新增数据库表或字段，都必须在同一次改动中把建表或加字段的 SQL 记录到项目根目录 [sql/](sql/) 下对应模块的脚本中。已发布的脚本保留原样，按编号追加对应模块的增量 SQL。提交前核对表、字段和脚本是否一致。
 - 结构变更同时更新 [ORM 模型](database/models/) 和 [Alembic 版本](database/migrations/versions/)，按 [建库与迁移说明](sql/README.md) 验证。业务路由使用 `request.state.database.transaction(identity)`，由认证层提供可信的 `TenantContext`。禁止以管理员或迁移账号处理业务，禁止在等待模型或工具时持有数据库事务。
+- [用户认证](auth/) 使用独立受限账号和 PostgreSQL 登录会话。需要登录的接口使用 `CurrentUser`，禁止从请求头、请求体或模型输出直接确定用户。全局账号不等于租户成员，后续租户接口还需核对成员资格。不要记录密码、登录 Cookie、令牌或完整认证请求体。
 - 跳过所有 Docker 操作。运维状态、日志、故障和文档样例由项目外独立启动的 HTTP 测试服务提供。
 - 按职责分包。新增或修改函数时，用简明的中文文档字符串说明用途，必要时解释会改变哪些状态。
 
@@ -27,6 +28,7 @@
 
 ### 修改时要保留的行为
 
+- 所有会话接口都需登录，按已验证的用户 ID 限制访问。相同账号重新登录后仍可访问本进程的历史会话。未登录返回 401，访问他人的会话返回 404。
 - 同一会话中，同编号同内容的消息重发时复用结果。同编号不同内容返回 HTTP 409。不要重复执行已完成的工具调用。
 - `ask_user` 必须单独调用。用户补充信息后沿用原任务编号、已有工具结果和剩余步数。会话及暂停任务保存在进程内存中，重启后清空。
 - [TaskContext](agent/context.py) 独立保存当前请求、目标、范围及来源。模型按需单独调用 `set_task_context`。受限工具用 `scope_bindings` 声明范围字段和参数的映射，执行时只认可宿主解析或用户确认的值。新任务和排队追加的请求不继承旧范围。详见 [后端说明](BACKEND.md#按需建立任务上下文)。
@@ -49,7 +51,7 @@ uv run alembic check
 .\.venv\Scripts\python.exe -m uvicorn personal:create_app --factory --host 127.0.0.1 --port 8765
 ```
 
-新环境先完成数据库初始化。使用 `GET /health` 检查进程，使用 `GET /ready` 检查应用账号访问 PostgreSQL 的能力。数据库测试数据只写到独立的临时库。
+新环境先完成数据库初始化。只测试登录时可改用 `personal:create_auth_app` 作为启动入口，无需模型配置。使用 `GET /health` 检查进程，使用 `GET /ready` 检查业务和认证连接。数据库测试数据只写到独立的临时库。
 
 默认读取 [插件配置](config/agent.toml)，用 `AGENT_PROFILE` 切换配置文件。默认模型插件读取 [模型配置](config/model.toml)，填写完整请求地址和模型 ID。按 `api_key_env` 指定的环境变量名提供密钥。省略 `api` 时，路径以 `/responses` 结尾的地址使用 Responses，其余使用 Chat Completions。HTTP 工具通过 `AGENT_P0_TOOLS` 和 `AGENT_P0_TOOL_URL` 配置。详见 [后端说明](BACKEND.md#按业务选择插件)。
 

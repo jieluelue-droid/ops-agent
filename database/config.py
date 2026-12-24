@@ -28,6 +28,7 @@ class _ConnectionSettings(BaseSettings):
     port: int = Field(ge=1, le=65535)
     name: str = Field(min_length=1)
     user: str = Field(min_length=1)
+    auth_user: str = Field(min_length=1)
     migration_user: str = Field(min_length=1)
     ssl: Literal["disable", "prefer", "require", "verify-ca", "verify-full"]
     connect_timeout: float = Field(gt=0)
@@ -47,9 +48,10 @@ class _ConnectionSettings(BaseSettings):
 
     @model_validator(mode="after")
     def separate_logins(self):
-        """阻止误用默认管理员或让迁移和应用共用一个账号。"""
-        if self.user == self.migration_user or "postgres" in {self.user, self.migration_user}:
-            raise ValueError("应用和迁移应使用不同的专用账号")
+        """阻止误用管理员，保证认证、业务和迁移账号分离。"""
+        logins = {self.user, self.auth_user, self.migration_user}
+        if len(logins) != 3 or "postgres" in logins:
+            raise ValueError("应用、认证和迁移应使用不同的专用账号")
         return self
 
     def _url(self, login: str, password: SecretStr | None) -> URL:
@@ -68,6 +70,8 @@ class DatabaseSettings(_ConnectionSettings):
     """业务连接池配置，不加载迁移密码。"""
 
     password: SecretStr | None = Field(default=None, repr=False)
+    auth_password: SecretStr | None = Field(default=None, repr=False)
+    auth_pool_size: int = Field(gt=0)
     pool_size: int = Field(gt=0)
     max_overflow: int = Field(ge=0)
     pool_timeout: float = Field(gt=0)
@@ -77,6 +81,10 @@ class DatabaseSettings(_ConnectionSettings):
     def url(self) -> URL:
         """返回应用账号的连接地址。"""
         return self._url(self.user, self.password)
+
+    def auth_url(self) -> URL:
+        """认证连接单独解析自身凭据，不能回退到业务或管理员密码。"""
+        return self._url(self.auth_user, self.auth_password)
 
 
 class MigrationSettings(_ConnectionSettings):

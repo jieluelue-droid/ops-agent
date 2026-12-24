@@ -4,13 +4,14 @@ from .agents import Agent, AgentVersion, AgentVersionResource, TenantResource
 from .audit import AuditLog
 from .conversations import Conversation, Message, MessageRequest, Task
 from .execution import EvidenceRecord, TaskCheckpoint, TaskEvent, ToolCall
-from .identity import LoginSession, Tenant, TenantMember, User
+from .identity import AuthRateLimit, LoginSession, Tenant, TenantMember, User
 
 __all__ = [
     "Agent",
     "AgentVersion",
     "AgentVersionResource",
     "AuditLog",
+    "AuthRateLimit",
     "Conversation",
     "EvidenceRecord",
     "LoginSession",

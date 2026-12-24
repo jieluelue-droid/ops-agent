@@ -3,15 +3,14 @@ from datetime import UTC, datetime
 from typing import Annotated
 from uuid import UUID, uuid5
 
-from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, ConfigDict, StringConstraints
 
-from conversations.auth import ensure_session, request_owner
+from auth import CurrentUser
 from conversations.store import MemoryStore
 
 HISTORY_LIMIT = 8
 MESSAGE_LIMIT = 2000
-SessionOwner = Annotated[str, Depends(request_owner)]
 
 
 class Message(BaseModel):
@@ -80,27 +79,26 @@ async def deliver(row, msg: Message, store: MemoryStore, agent_factory):
 def mount_conversations(app: FastAPI, store: MemoryStore, agent_factory) -> None:
     """给应用注册创建会话、查看历史、发送消息和查询任务的接口。"""
     @app.post("/conversations")
-    async def create(request: Request, response: Response):
-        """为当前用户创建会话，并返回后续发消息时要用的会话编号。"""
-        owner = ensure_session(request, response)
-        return {"id": store.create(owner)["id"]}
+    async def create(user: CurrentUser):
+        """将新会话绑定到已登录的账号，换设备登录后仍归同一账号。"""
+        return {"id": store.create(str(user.id))["id"]}
 
     @app.get("/conversations/{cid}")
-    async def history(cid: UUID, owner: SessionOwner):
+    async def history(cid: UUID, user: CurrentUser):
         """核对会话归属后，返回用户和 Agent 已经发送的消息。"""
-        async with store.access(str(cid), owner) as row:
+        async with store.access(str(cid), str(user.id)) as row:
             return {"id": row["id"], "messages": row["messages"], "resource": {}}
 
     @app.post("/conversations/{cid}/messages")
-    async def send(cid: UUID, msg: Message, owner: SessionOwner):
+    async def send(cid: UUID, msg: Message, user: CurrentUser):
         """在指定会话里处理用户消息。同一会话的请求依次处理，避免重复执行或打乱消息顺序。"""
-        async with store.access(str(cid), owner) as row:
+        async with store.access(str(cid), str(user.id)) as row:
             return await deliver(row, msg, store, agent_factory)
 
     @app.get("/conversations/{cid}/tasks/{task}")
-    async def task_status(cid: UUID, task: UUID, owner: SessionOwner):
+    async def task_status(cid: UUID, task: UUID, user: CurrentUser):
         """从最新的消息往前查，返回指定任务最近一次的回复、状态和执行轨迹。"""
-        async with store.access(str(cid), owner) as row:
+        async with store.access(str(cid), str(user.id)) as row:
             for message in reversed(row["messages"]):
                 if message["task_id"] == str(task) and message["role"] == "assistant":
                     return message
