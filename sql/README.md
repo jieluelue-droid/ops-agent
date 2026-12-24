@@ -1,6 +1,6 @@
 # PostgreSQL 建库与迁移
 
-项目使用 PostgreSQL 18。默认连接本机 `127.0.0.1:5432` 的 `ops_agent` 库，业务表位于 `agent` 模式。FastAPI 按需打开连接，启动时不执行 DDL。账号和登录会话已入库，Agent 对话内容仍保存在进程内。
+项目使用 PostgreSQL 18。默认连接本机 `127.0.0.1:5432` 的 `ops_agent` 库，业务表位于 `agent` 模式。FastAPI 按需打开连接，启动时不执行 DDL。账号、登录、个人及企业空间、成员、邀请、助手版本、资源绑定和管理审计已入库。对话、选中的模型编号、任务及证据仍保存在进程内。
 
 ## 已初始化的开发机
 
@@ -29,7 +29,7 @@ $env:PGCLIENTENCODING = "UTF8"
 ```
 
 - `ops_agent_migrator` 拥有 `agent` 模式和其中的表，负责 Alembic 迁移。它没有创建数据库、管理角色或绕过行级安全的权限。
-- `ops_agent_app` 供 FastAPI 使用。它没有建表权限，不能直接读取用户密码或登录会话。成员与资源只读，运行数据按需读写，审计仅追加，管理员和所有者可以查询本企业的审计记录。
+- `ops_agent_app` 供 FastAPI 使用。它没有建表权限，不能直接读取用户密码或登录会话。成员与资源通过受限函数管理，运行数据按需读写，审计仅追加，管理员和所有者可以查询本空间的审计记录。
 - `ops_agent_auth` 供 [认证模块](../auth/service.py) 使用，按列访问账号和登录会话，独立维护短期计数。没有对话访问和成员管理权限。
 - 默认角色名与授权脚本配套。使用自定义登录名时，同步分配对应的权限。生产环境为应用和迁移分别提供凭据，应用进程无需持有迁移密码。
 
@@ -47,7 +47,7 @@ $env:PGCLIENTENCODING = "UTF8"
 | `AGENT_DB_POOL_TIMEOUT`、`AGENT_DB_POOL_RECYCLE` | 等待连接和连接回收时间，单位为秒 |
 | `AGENT_DB_CONNECT_TIMEOUT`、`AGENT_DB_COMMAND_TIMEOUT` | 建立连接和执行业务 SQL 的超时秒数 |
 
-配置好凭据后执行上方的 `uv run alembic upgrade head` 和 `uv run alembic check`。当前共 18 张业务表、一个用于校验账号状态的视图和 Alembic 管理的版本表。连接数预算按每进程的业务常驻、溢出和认证池相加计算，默认上限共 13 个。
+配置好凭据后执行上方的 `uv run alembic upgrade head` 和 `uv run alembic check`。当前共 19 张业务表，其中 16 张强制启用行级安全。另有一个校验账号状态的视图和 Alembic 管理的版本表。连接数预算按每进程的业务常驻、溢出和认证池相加计算，默认上限共 13 个。
 
 ## 表结构与版本记录
 
@@ -61,12 +61,21 @@ $env:PGCLIENTENCODING = "UTF8"
 | [006_tenant_isolation.sql](006_tenant_isolation.sql) | 租户、会话和审计的行级安全策略 |
 | [007_runtime_access.sql](007_runtime_access.sql) | active_user 视图、有效账号检查和运行权限 |
 | [008_auth.sql](008_auth.sql) | auth_rate_limits、身份列级授权、停用账号或修改密码哈希时撤销登录 |
+| [009_workspaces.sql](009_workspaces.sql) | tenants 增加 tenant_type、personal_user_id，调整成员唯一索引，新建 tenant_invitations，初始化个人与企业空间 |
+| [010_membership.sql](010_membership.sql) | 邀请、加入、退出、角色调整、所有权转移与审计函数 |
+| [011_workspace_agents.sql](011_workspace_agents.sql) | 默认助手和模型入口、旧账号个人空间补齐、助手发布、授权与资源状态 |
+
+[空间迁移 0003_workspaces](../database/migrations/versions/0003_workspaces.py) 在一个事务内执行 009 至 011。旧租户按企业保留，旧账号补齐独立个人空间。迁移前检查同一个企业是否存在多个未撤销的 owner，遇到冲突需要先明确所有权。此版本使用固定搜索路径和仅授予业务角色的管理函数，授权策略与默认角色名配套。
+
+注册事务通过触发器一并创建用户、个人空间、成员、默认助手和平台模型入口。企业创建由登录账号发起。应用业务角色只能通过受限入口查询本人的空间并取得成员编号。退出和移除后旧编号封存，再加入生成新编号。平台模型配置保存在服务器，数据库的模型资源只控制本空间能否使用平台模型。
+
+[空间回退](rollback/0003_workspaces.sql) 仅用于空库或可安全撤销的初始化数据。存在邀请、成员历史冲突、个人空间业务数据或管理历史时会拒绝回退。生产变更前应先备份。
 
 [首版迁移](../database/migrations/versions/0001_initial.py) 执行 001 到 007，[认证迁移](../database/migrations/versions/0002_auth.py) 执行 008。由 Alembic 维护版本，避免逐个运行这些脚本。迁移失败后先排查原因，修复后重试。[回退认证](rollback/0002_auth.sql) 会撤销全部登录并丢弃限流计数，保留用户和登录历史。首版的[回退脚本](rollback/0001_initial.sql)只允许回退空库，不能替代备份与数据恢复。
 
 **每次新增表或字段必须同步更新本目录。**
 
-1. 保留已发布脚本，新增按编号排列的模块增量文件，例如 `009_conversations_add_summary.sql`，同步更新 [ORM 模型](../database/models/)。
+1. 保留已发布脚本，新增按编号排列的模块增量文件，例如 `012_conversations_add_summary.sql`，同步更新 [ORM 模型](../database/models/)。
 2. 用 `uv run alembic revision -m "add conversation summary"` 创建版本。在 `upgrade()` 中调用 `database.migrations.sql.execute_file` 执行这个文件，明确回退方案。不要在脚本中手写 `BEGIN` 或 `COMMIT`。
 3. 新业务表需要租户复合外键、索引、行级安全策略和最小授权。先在独立测试库验证升级、回滚和权限，再执行正式迁移。使用 `uv run alembic upgrade head --sql` 可离线审阅完整 SQL。用 `uv run alembic check` 比较 ORM 与表结构，单独测试策略和授权。
 
@@ -106,7 +115,7 @@ FastAPI 路由通过 `request.state.database` 取得该应用的连接池。事�
 ```powershell
 $env:OPS_AGENT_TEST_PG = "1"
 try {
-    uv run pytest -q tests/test_postgres.py tests/test_auth_postgres.py
+    uv run pytest -q tests/test_postgres.py tests/test_auth_postgres.py tests/test_tenants_postgres.py
 } finally {
     Remove-Item -LiteralPath Env:OPS_AGENT_TEST_PG
 }

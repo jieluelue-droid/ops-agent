@@ -94,7 +94,7 @@ def _cookie_options(request: Request) -> dict:
     responses={**_CREDENTIAL_ERRORS, 409: {"model": AuthError, "description": "邮箱已注册"}},
 )
 async def register(data: Registration, request: Request) -> UserProfile:
-    """注册全局用户。成功后请调用登录接口，注册不分配任何租户角色。"""
+    """注册账号并创建本人的个人空间和默认助手。成功后请调用登录接口。"""
     service: AuthService = request.state.auth
     if not service.settings.allow_registration:
         raise HTTPException(403, "当前未开放注册")

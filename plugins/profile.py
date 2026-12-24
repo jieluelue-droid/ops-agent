@@ -41,8 +41,14 @@ def load_profile(path: str | Path = DEFAULT_PROFILE, *, registry: PluginRegistry
     path = Path(path).resolve()
     with path.open("rb") as file:
         profile = Profile.model_validate(tomllib.load(file))
+    return assemble_profile(profile, path.parent, registry=registry, local_tools=local_tools, mcp_stdio=mcp_stdio)
+
+
+def assemble_profile(profile: Profile, directory: Path, *, registry=None, local_tools=(), mcp_stdio=None,
+                     selected_model=None):
+    """用已校验的插件清单构建执行参数。平台选好模型后，空间配置只负责扩展。"""
     settings = profile.agent
-    available = builtin_registry(path.parent, local_tools, mcp_stdio=mcp_stdio)
+    available = builtin_registry(directory, local_tools, mcp_stdio=mcp_stdio)
     if registry is not None:
         available.include(registry)
     selected = set()
@@ -55,7 +61,7 @@ def load_profile(path: str | Path = DEFAULT_PROFILE, *, registry: PluginRegistry
         selected.add(key)
         return available.bind(kind, name, profile.plugins.get(key, {}))
 
-    model_factory = bind("model", settings.model)
+    model_factory = bind("model", settings.model) if selected_model is None else None
     providers = [bind("tools", name) for name in settings.tools]
     plugins = RuntimePlugins(
         loop=bind("loop", settings.loop),
@@ -73,7 +79,7 @@ def load_profile(path: str | Path = DEFAULT_PROFILE, *, registry: PluginRegistry
             tools.add_provider(supplied)
         else:
             tools.register_all(supplied)
-    model = model_factory()
+    model = model_factory() if model_factory is not None else selected_model
     return {
         "model": model, "tools": tools, "plugins": plugins,
         "max_steps": settings.max_steps, "max_seconds": settings.max_seconds,

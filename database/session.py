@@ -35,6 +35,22 @@ _AUTH_READY = text("""
 """)
 
 
+_WORKSPACE_TRIGGERS = text("""
+    SELECT NOT EXISTS (
+        SELECT FROM (VALUES
+            ('agent.users', 'create_personal_workspace'),
+            ('agent.tenant_members', 'guard_membership'),
+            ('agent.tenant_members', 'seed_workspace_agent')
+        ) AS expected(rel, trigger_name)
+        WHERE NOT EXISTS (
+            SELECT FROM pg_catalog.pg_trigger t
+            WHERE t.tgrelid = to_regclass(expected.rel) AND t.tgname = expected.trigger_name
+              AND t.tgenabled IN ('O', 'A') AND NOT t.tgisinternal
+        )
+    )
+""")
+
+
 class AuthenticationUnavailable(RuntimeError):
     """认证存储不可用，调用方不能把基础设施异常当成凭据错误。"""
 
@@ -76,6 +92,14 @@ class Database:
             raise AuthenticationUnavailable(type(exc).__name__) from exc
 
     @asynccontextmanager
+    async def registration(self) -> AsyncIterator[AsyncConnection]:
+        """在注册提交前检查空间初始化触发器，缺少任意一项就回滚用户和空间。"""
+        async with self.authentication() as connection:
+            yield connection
+            if await connection.scalar(_WORKSPACE_TRIGGERS) is not True:
+                raise AuthenticationUnavailable("WorkspaceInitializationUnavailable")
+
+    @asynccontextmanager
     async def transaction(self, identity: TenantContext) -> AsyncIterator[AsyncSession]:
         """先核实成员，再交出会话。正常退出时提交，异常或取消时回滚。"""
         async with self._sessions.begin() as session:
@@ -83,11 +107,13 @@ class Database:
             yield session
 
     async def ready(self) -> bool:
-        """核对业务库迁移版本和认证连接权限，不写入数据。"""
+        """核对业务库迁移版本、空间初始化和认证连接权限，不写入数据。"""
         try:
             async with self.engine.connect() as connection:
                 result = await connection.execute(text("SELECT version_num FROM agent.alembic_version"))
                 if result.scalar_one_or_none() != _head_revision():
+                    return False
+                if await connection.scalar(_WORKSPACE_TRIGGERS) is not True:
                     return False
             async with self._auth_engine.connect() as connection:
                 return await connection.scalar(_AUTH_READY) is True

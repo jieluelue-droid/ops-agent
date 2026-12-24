@@ -1,0 +1,9 @@
+# 平台维护可选模型。默认项 default 自动沿用现有模型配置。
+# 每个附加模型指向一份与 model.toml 格式相同的文件，密钥由其 api_key_env 指定。
+[models]
+
+# [models.fast]
+# name = "快速模型"
+# path = "fast.local.toml"
+# roles = ["owner", "admin", "member"]  # 可选，省略时全部角色可用
+# tenant_ids = ["00000000-0000-0000-0000-000000000001"]  # 可选，省略时所有空间可用

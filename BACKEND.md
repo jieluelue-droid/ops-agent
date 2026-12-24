@@ -2,13 +2,13 @@
 
 ## 启动与配置
 
-启动时先读取 [插件配置](config/agent.toml)，默认的 `configured` 模型插件继续读取 [模型配置](config/model.toml)。将 `url` 改为模型服务的完整请求地址，`name` 改为提供方指定的模型 ID。修改后重启 Agent。已有 Chat Completions 配置可以继续使用。
+平台启动时先读取 [插件配置](config/agent.toml)，默认的 `configured` 模型插件读取 [模型配置](config/model.toml)。部署人员将 `url` 改为完整的请求地址，`name` 改为供应商的模型 ID，在服务端设置密钥环境变量，修改后重启。终端用户只需[选择模型](#选择模型与开始对话)。
 
 首次运行或更新依赖后，在项目根目录执行 `uv sync --locked`。默认不附带业务技能，MCP 需要显式配置。当前会话和证据留在进程内，重启后清空。Milvus 暂缓。
 
 数据库使用 PostgreSQL 18、SQLAlchemy 2.x 和 asyncpg。新环境按 [建库与迁移说明](sql/README.md) 完成首次初始化。从 `0001_initial` 升级的环境需要先创建认证账号，再执行 `uv run alembic upgrade head`。FastAPI 生命周期管理连接池，启动时不自动建表。默认连接地址、账号和超时见 [数据库配置](config/database.toml)。密码从环境或 PostgreSQL 密码文件读取。
 
-用户认证使用独立的数据库连接池。需要访问租户内业务表时，服务端还要核实成员关系，再将用户、企业和成员 ID 组成 [TenantContext](database/tenant.py)，通过 `request.state.database.transaction(identity)` 开启短事务。当前注册不创建企业或分配角色。
+用户认证使用独立的数据库连接池。注册时自动创建个人空间、本人的所有者身份和默认助手。业务请求按空间核实成员关系，将用户、空间和成员 ID 组成 [TenantContext](database/tenant.py)，通过 `request.state.database.transaction(identity)` 开启短事务。应用等待模型和工具时会归还数据库连接。
 
 | 模型配置项 | 用途 |
 |---|---|
@@ -42,7 +42,7 @@ request_timeout_seconds = 15
 
 ## 用户认证
 
-完整 Agent 已包含认证接口。只验证用户认证时，在项目根目录使用下方命令，无需模型 API Key。两种入口选择一个运行即可。PyCharm 的模块名称填 `uvicorn`，参数填 `personal:create_auth_app --factory --host 127.0.0.1 --port 8765`。
+完整 Agent 已包含认证和空间管理。只验证登录、企业成员和邀请时可在项目根目录运行下方命令，无需模型 API Key。这个入口不挂载模型、助手和会话接口。PyCharm 的模块名称填 `uvicorn`，参数填 `personal:create_auth_app --factory --host 127.0.0.1 --port 8765`。
 
 ```powershell
 uv run uvicorn personal:create_auth_app --factory --host 127.0.0.1 --port 8765
@@ -75,9 +75,69 @@ uv run uvicorn personal:create_auth_app --factory --host 127.0.0.1 --port 8765
 
 登录 Cookie 使用 `HttpOnly` 和 `SameSite=Strict`。浏览器写入请求须同源。通过反向代理部署时保留原始 Host，只允许可信代理转发协议和客户端地址。生产环境需要 HTTPS、独立强密码和受控的注册策略。不要在日志里记录请求体、Cookie 或密码。
 
+## 选择模型与开始对话
+
+用完整服务 `personal:create_app` 登录后，可在 Swagger 中完成以下操作。
+
+1. 调用 `GET /tenants`。选择一条空间记录，用它的 `id` 填写后续路径的 `tenant_id`。标有 `is_default: true` 的是个人空间。不同标签页可以同时打开不同空间。
+2. 调用 `GET /tenants/{tenant_id}/models` 查看模型。每项只返回 `id`、`name`、`is_default`。调用 `GET /tenants/{tenant_id}/agents` 查看可用助手。
+3. 调用 `POST /tenants/{tenant_id}/conversations`。可直接提交空对象，也可提交 `{"agent_code":"default","model_id":"default"}`。响应中的 `id` 是会话编号 `cid`。
+4. 调用 `POST /tenants/{tenant_id}/conversations/{cid}/messages`。每条新消息生成一个新的 UUID。下面的示例假设第 2 步返回了 `fast`。
+
+```json
+{
+  "message_id": "7e6e8670-9857-464f-98af-25fb69bcbc21",
+  "text": "请接着解释刚才的结论",
+  "model_id": "fast"
+}
+```
+
+新会话省略模型时用 `default`。后续省略时沿用会话上次的选择。新任务使用同一会话最近 8 条消息的文字，切换模型后这部分内容也会发给新模型。回复和任务详情返回本次实际选用的 `model_id`。追问期间保留原模型、助手版本和任务编号，尝试换模型返回 409。相同 `message_id` 只用于重发原请求，修改正文或模型选择返回 409。未知或越权的模型编号返回 403。提交地址、密钥等额外字段返回 422。
+
+### 平台登记模型
+
+`default` 自动使用已有模型配置。[config/models.toml](config/models.toml) 默认只有空的附加清单。平台为每个附加模型准备一份与 `model.toml` 格式相同的配置，用 `api_key_env` 指定服务端环境变量名。模型可以分别使用 Chat Completions 和 Responses。下例将 `config/fast.local.toml` 登记为可供所有空间选择的模型。
+
+```toml
+[models.fast]
+name = "快速模型"
+path = "fast.local.toml"
+roles = ["owner", "admin", "member"]
+```
+
+`fast` 是公开编号，`name` 是展示名称。省略 `roles` 允许全部角色。要限定空间，在同一段中增加 `tenant_ids` 字符串数组，填写允许的空间 UUID。两项同时配置时须同时满足。配置路径相对清单文件解析，可用 `AGENT_MODELS` 或 `create_app(models_path=...)` 替换清单。重复编号、空授权范围或缺少所需密钥会阻止启动。环境变量和本地配置由部署方维护。仓库内的默认模型地址和名称是示例值。
+
+## 空间与成员
+
+`POST /tenants` 提交 `{"name":"示例企业"}` 创建企业，当前账号成为所有者。一个账号可加入多家企业。下面的路径均以 `/tenants/{tenant_id}` 开头。个人空间仅本人使用，不开放企业邀请、成员管理、退出和转让。
+
+| 接口 | 作用与权限 |
+| --- | --- |
+| `GET /members`、`GET /invitations` | 所有者与管理员查看成员和待接受邀请。 |
+| `POST /invitations` | 提交 `email` 和可选的 `role`。管理员只能邀请普通成员，所有者还可邀请管理员。返回一次性 `token`，有效期 7 天。 |
+| `POST /invitations/accept` | 用受邀邮箱登录后提交 `token`。邀请与企业、邮箱和邀请人当前权限绑定。 |
+| `DELETE /invitations/{invitation_id}` | 撤销邀请，管理员只能撤销普通成员邀请。 |
+| `POST /members/{member_id}/suspend`、`POST /members/{member_id}/restore` | 临时停用或恢复。管理员限操作普通成员，恢复后保留原成员编号。 |
+| `DELETE /members/{member_id}`、`POST /leave` | 管理者移除成员或本人退出。重新加入时生成新成员编号，不能访问旧身份的私聊。 |
+| `PATCH /members/{member_id}`、`POST /transfer` | 所有者可提交 `role` 在 admin 和 member 之间切换他人角色，或提交 `member_id` 转让所有权。转让后原所有者成为管理员。所有者退出前需先转让。 |
+| `GET /audit-logs` | 所有者和管理员查看本空间的操作摘要。可用 `limit` 和 `offset` 翻页。 |
+
+目前不发送邀请邮件，也未核验邮箱所有权。邀请人通过可信渠道把空间编号和邀请码交给受邀本人。管理员和所有者都不能读取其他成员的私聊。登录 Cookie 只确定用户，切换空间不会改变旧任务归属。
+
+## 空间助手与扩展
+
+个人空间和新企业都自带 `default` 助手，允许平台模型及内置追问和任务上下文。独立 Agent 工厂的全局工具、技能和 MCP 凭据不会自动共享给任何空间。每个空间可以发布自己的助手。
+
+1. 平台在 `config/workspaces/<空间 UUID>/research/agent.toml` 放入可信配置。例如写入 `[agent]` 和下一行 `tools = []`。可用 `AGENT_WORKSPACES` 或 `create_app(workspace_root=...)` 指定根目录。该目录在本地维护，按版本使用独立的子目录名。
+2. 所有者或管理员通过 `GET /tenants/{tenant_id}/profiles` 查看配置名。所有者向 `POST /tenants/{tenant_id}/agents/helper/versions` 提交 `{"name":"资料助手","profile":"research","allowed_roles":["owner","admin","member"]}`，即可发布 `helper`。省略 `profile` 时使用默认配置。
+3. 创建会话时传 `"agent_code":"helper"`。新任务使用新发布的版本，追问保留原版本。保留旧版扩展文件直至任务结束，文件变更会使旧摘要失效。省略 `allowed_roles` 时保留已有授权，首次发布默认对该空间全部角色开放。
+4. 所有者可用 `PATCH /tenants/{tenant_id}/agents/helper` 提交 `allowed_roles` 调整角色，必须保留 `owner`。所有者和管理员可通过 `GET /tenants/{tenant_id}/resources` 查看资源，再用 `PATCH /tenants/{tenant_id}/resources/{resource_id}` 提交 `{"enabled":false}` 停用资源。模型资源控制整个平台模型入口。
+
+空间清单省略 `tools` 时按空列表处理，禁止指定 `model`。HTTP 工具须同时指定清单路径和服务地址。技能和工具文件放在该配置目录内，禁止外部链接。Python 工具与 MCP stdio 授权分别用 `workspace_tools` 和 `workspace_stdio` 传入，以空间 UUID 对象为键。模型、工具调用和追问恢复会重新检查授权，已经发出的外部操作无法撤回。
+
 ## 按业务选择插件
 
-项目自带的配置启用了工具循环、结构化任务上下文和[目录技能](#按需使用-skills)。可为不同助手各写一份 TOML，使用 `create_app(profile_path=...)` 或环境变量 `AGENT_PROFILE` 切换。显式路径优先。TOML 中插件参数的相对路径按这份配置所在目录解析。独立配置省略 `skills` 时不启用任何技能。
+以下示例适用于独立 Agent 工厂 `app.state.agent_factory()`，项目默认配置使用工具循环、结构化任务上下文和[目录技能](#按需使用-skills)。使用 `create_app(profile_path=...)` 或环境变量 `AGENT_PROFILE` 切换全局配置，显式路径优先。相对路径按配置所在目录解析。空间会话按[空间助手与扩展](#空间助手与扩展)发布配置。
 
 例如在 `config/chat.local.toml` 中配置纯问答。
 
@@ -468,6 +528,7 @@ Python 工具使用 `@tool(scope_bindings={"environment": "env"})`，类工具�
 | `plugins/mcp/` | 校验服务配置、隔离连接、发现经授权的只读工具并适配调用结果。 |
 | `evidence/` | 工具观测映射、校验接口、任务内证据登记和查询。 |
 | `auth/` | 全局账号、密码哈希、登录撤销、身份校验和频率限制。 |
+| `tenants/` | 成员与审计、平台模型清单、助手发布、资源装配和运行授权。 |
 | `conversations/` | 已登录用户的会话 API、归属检查和内存存储。 |
 | `database/` | PostgreSQL 配置、异步连接池、事务、租户身份检查、ORM 映射和 Alembic 迁移。 |
 | `sql/` | 每个模块的建表或增量脚本、授权策略及回退脚本。 |
@@ -505,7 +566,7 @@ async def run(model, tools, text):
 | 扩展点 | 约定 |
 |---|---|
 | [消息与决策](agent/types.py) | 模型返回 `Reply`、`Call` 或 `ToolCalls`。两种协议单轮最多接受 16 个调用，调用编号必须唯一。工具结果按请求顺序回填。`ask_user` 必须单独调用。 |
-| `Hooks` | `transform_context(messages)` 返回模型所需的消息副本。`before_tool_call(call)` 返回拒绝代码或 `None`。`after_tool_call(call, result)` 返回处理后的结果。 |
+| `Hooks` | `authorize()` 在启动、推理、发现动态工具和调用工具前检查权限，配置后只有返回 `True` 才继续。`transform_context(messages)` 返回模型所需的消息副本。`before_tool_call(call)` 返回拒绝代码或 `None`。`after_tool_call(call, result)` 返回处理后的结果。 |
 | [事件订阅](agent/events.py) | 可订阅运行、轮次、消息和工具执行的开始与结束事件，以及 `waiting_input`。监听器可同步或异步，须及时返回。 |
 | 增量更新 | 自定义模型异步生成器可先产生文本增量，最后产生完整决策。工具异步生成器可先产生进度字典，最后产生带 `status` 的结果。只有最终消息写入上下文。 |
 
@@ -513,12 +574,14 @@ async def run(model, tools, text):
 
 ## 会话 API
 
+下表的 `/conversations` 路径固定使用个人空间。企业和显式个人空间在路径前添加 `/tenants/{tenant_id}`。个人空间还支持简写 `GET /models` 和 `GET /agents`。完整请求示例见[选择模型与开始对话](#选择模型与开始对话)。
+
 | 接口 | 用途 |
 |---|---|
 | GET `/health` | 仅探测服务进程。 |
 | GET `/ready` | 验证业务与认证连接、角色、租户表的强制行级安全和迁移版本。成功返回 200，否则返回 503。 |
-| POST `/conversations` | 使用已有登录 Cookie 创建归当前账号所有的会话。 |
-| POST `/conversations/{cid}/messages` | 用 `message_id` 和 `text` 发消息。同编号同内容重发时返回已记录的回复。 |
+| POST `/conversations` | 为当前成员创建私聊，可传 `agent_code` 和 `model_id`。 |
+| POST `/conversations/{cid}/messages` | 用 `message_id` 和 `text` 发消息，可传 `model_id`。同编号同内容重发时复用已记录的回复。 |
 | GET `/conversations/{cid}` | 查询当前会话的对话历史。 |
 | GET `/conversations/{cid}/tasks/{task}` | 查看任务最近的回复和执行轨迹。 |
 

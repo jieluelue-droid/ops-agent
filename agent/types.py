@@ -72,6 +72,8 @@ class Hooks:
     transform_context: Callable | None = None
     before_tool_call: Callable | None = None
     after_tool_call: Callable | None = None
+    # 宿主按当前授权决定能否继续，省略时内核可独立运行。
+    authorize: Callable | None = None
 
 
 @dataclass

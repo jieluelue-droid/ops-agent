@@ -42,6 +42,10 @@ ASK = {
 }
 
 
+class AccessDenied(Exception):
+    """宿主已收回执行权限，或暂时无法确认授权。"""
+
+
 class ToolProviderError(Exception):
     """动态工具未能完整、安全地注册，当前请求不能继续使用工具。"""
 
@@ -84,6 +88,16 @@ class AgentRuntime:
         self.clock = clock
         self.plugins = plugins or RuntimePlugins()
         self.pending_model: ModelRequest | None = None
+
+    async def _authorize(self):
+        """外部执行前向宿主复核。检查异常时也停止，不把内部原因交给模型。"""
+        if self.hooks.authorize is not None:
+            try:
+                allowed = await invoke(self.hooks.authorize)
+            except Exception:  # noqa: BLE001  宿主授权回调异常时必须阻止后续操作。
+                raise AccessDenied from None
+            if allowed is not True:
+                raise AccessDenied
 
     def _create_plugins(self):
         """在工作线程中创建本次请求的插件和技能工具，应用级工具表保持不变。"""
@@ -143,9 +157,13 @@ class AgentRuntime:
         try:
             async with asyncio.timeout(self.max_seconds):
                 await self.events.emit(state, "agent_start")
+                await self._authorize()
                 if state.step == 0 and not await self._start_request(state, text):
                     return
                 await self._run_turns(state, text)
+        except AccessDenied:
+            state.problem = "access_denied"
+            self.finish(state, "failed", "当前授权已失效或无法核验，任务已停止。", state.problem)
         except ToolProviderError:
             state.problem = "tool_provider_error"
             self.finish(state, "failed", "无法接入已配置的工具，请检查服务和工具授权。", state.problem)
@@ -164,6 +182,8 @@ class AgentRuntime:
         """首次需要工具时才发现动态工具，后续推理和直接调用共用本次注册结果。"""
         if not isinstance(self.tools, ToolRegistry) or self._active_tools is not self.tools:
             return
+        if self.tools.has_providers:
+            await self._authorize()
         try:
             bound = await self.tools.bind_providers(self._tool_stack)
             if bound is not self.tools:
@@ -293,6 +313,7 @@ class AgentRuntime:
                 if self.context.structured:
                     definitions.append(deepcopy(SET_CONTEXT))
             self.pending_model = request
+            await self._authorize()
             decision = await invoke_adapter(self.decide, messages, definitions, self._remaining())
             streaming = isinstance(decision, AsyncIterable)
             if streaming:
@@ -353,21 +374,16 @@ class AgentRuntime:
             blocked = "invalid_context_batch"
         elif updating and not self.context.structured:
             blocked = "tool_unavailable"
-        # 策略也能直接提交工具请求。先拦截超额、非法批次和纯追问，再发现动态工具。
-        if not blocked and any(call.name not in self.skill_tools for call in calls):
-            await self._prepare_tools()
-        sequential = getattr(self._active_tools, "requires_sequential", None)
-        if (self.parallel_tools and len(calls) > 1
-                and not any(c.name in self.skill_tools for c in calls)
-                and not (sequential and any(sequential(c.name) for c in calls))):
-            try:
-                async with asyncio.TaskGroup() as group:
-                    jobs = [group.create_task(self._execute(state, c, blocked)) for c in calls]
-            except* TimeoutError:
-                raise TimeoutError from None
-            completed = [job.result() for job in jobs]
-        else:
-            completed = [await self._execute(state, c, blocked) for c in calls]
+        try:
+            completed = await self._execute_batch(state, calls, blocked)
+        except AccessDenied:
+            # 整批停止。已经开始的外部操作无法撤回，不再向模型提供任何业务结果。
+            for call in calls:
+                await self._append(state, {
+                    "role": "tool", "tool_call_id": call.id,
+                    "content": json.dumps(error("access_denied")),
+                })
+            raise
         results = []
         for call, (result, collected_at) in zip(calls, completed, strict=True):
             if (self.evidence is not None and not asking and not updating
@@ -382,6 +398,25 @@ class AgentRuntime:
             })
         if updating and state.task_context.pending_scope and state.step < self.max_steps:
             await self._pause(state, state.task_context.question(), "set_task_context", "confirm_scope")
+
+    async def _execute_batch(self, state, calls, blocked):
+        """执行一批工具，某项授权被撤回时停止整个批次。"""
+        # 策略也能直接提交工具请求。先拦截超额、非法批次和纯追问，再发现动态工具。
+        if not blocked and any(call.name not in self.skill_tools for call in calls):
+            await self._prepare_tools()
+        sequential = getattr(self._active_tools, "requires_sequential", None)
+        if (self.parallel_tools and len(calls) > 1
+                and not any(c.name in self.skill_tools for c in calls)
+                and not (sequential and any(sequential(c.name) for c in calls))):
+            try:
+                async with asyncio.TaskGroup() as group:
+                    jobs = [group.create_task(self._execute(state, c, blocked)) for c in calls]
+            except* TimeoutError:
+                raise TimeoutError from None
+            except* AccessDenied:
+                raise AccessDenied from None
+            return [job.result() for job in jobs]
+        return [await self._execute(state, c, blocked) for c in calls]
 
     def _record_problem(self, state, calls, results, updating):
         """技能读取只能修复技能自身的失败，同批出现业务错误时优先保留业务错误。"""
@@ -413,12 +448,16 @@ class AgentRuntime:
                 if call.name in self.skill_tools:
                     result, skill = await self.skill_tools.confirm(call, result)
             return result, datetime.now(UTC)
+        except AccessDenied:
+            result = error("access_denied")
+            raise
         finally:
             self._trace(state, "tool", result["status"], started, call.name, result.get("code"), skill=skill)
             await self.events.emit(state, "tool_execution_end", **info, status=result["status"])
 
     async def _dispatch(self, state, call):
         """先执行宿主拦截和范围检查，再分发到任务内技能工具或共享业务工具。"""
+        await self._authorize()
         if self.hooks.before_tool_call:
             try:
                 block = await invoke(self.hooks.before_tool_call, call)

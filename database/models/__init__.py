@@ -4,7 +4,14 @@ from .agents import Agent, AgentVersion, AgentVersionResource, TenantResource
 from .audit import AuditLog
 from .conversations import Conversation, Message, MessageRequest, Task
 from .execution import EvidenceRecord, TaskCheckpoint, TaskEvent, ToolCall
-from .identity import AuthRateLimit, LoginSession, Tenant, TenantMember, User
+from .identity import (
+    AuthRateLimit,
+    LoginSession,
+    Tenant,
+    TenantInvitation,
+    TenantMember,
+    User,
+)
 
 __all__ = [
     "Agent",
@@ -21,6 +28,7 @@ __all__ = [
     "TaskCheckpoint",
     "TaskEvent",
     "Tenant",
+    "TenantInvitation",
     "TenantMember",
     "TenantResource",
     "ToolCall",

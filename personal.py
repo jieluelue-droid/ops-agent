@@ -13,14 +13,18 @@ from conversations.store import MemoryStore
 from database import Database, DatabaseSettings
 from plugins import DEFAULT_PROFILE, load_profile
 from plugins.builtin import DEFAULT_MODEL_CONFIG
+from tenants.agents import router as agent_router
+from tenants.models import DEFAULT_MENU, ModelChoice, ModelMenu, load_choices
+from tenants.profiles import Profiles
+from tenants.routes import router as tenant_router
 
-__all__ = ["DEFAULT_MODEL_CONFIG", "build_personal_app", "create_app", "create_auth_app"]
+__all__ = ["DEFAULT_MODEL_CONFIG", "ModelChoice", "build_personal_app", "create_app", "create_auth_app"]
 
 
 def create_auth_app(
     *, database_settings: DatabaseSettings | None = None, auth_settings: AuthSettings | None = None
 ) -> FastAPI:
-    """单独启动认证、Swagger 和健康检查，不加载模型或工具。"""
+    """单独启动认证、空间管理、Swagger 和健康检查，不加载模型或工具。"""
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -47,6 +51,7 @@ def create_auth_app(
         return {"status": "ok", "database": "ok"}
 
     mount_auth(app)
+    app.include_router(tenant_router)
     return app
 
 
@@ -61,10 +66,12 @@ def build_personal_app(
     max_seconds=20,
     max_tool_calls=None,
     parallel_tools=None,
+    model_choices=(),
+    workspace_profiles: Profiles | None = None,
     database_settings: DatabaseSettings | None = None,
     auth_settings: AuthSettings | None = None,
 ):
-    """每个任务创建独立 Agent，共用模型、工具清单和任务插件工厂。"""
+    """保留独立 Agent 工厂，HTTP 任务使用平台模型菜单和本空间的扩展。"""
     app = create_auth_app(database_settings=database_settings, auth_settings=auth_settings)
     app.state.agent_factory = partial(
         Agent,
@@ -80,7 +87,10 @@ def build_personal_app(
         if parallel_tools is None
         else parallel_tools,
     )
-    mount_conversations(app, MemoryStore(), app.state.agent_factory)
+    app.state.model_menu = ModelMenu(model, model_choices)
+    app.state.profiles = workspace_profiles or Profiles()
+    app.include_router(agent_router)
+    mount_conversations(app, MemoryStore())
     return app
 
 
@@ -91,14 +101,27 @@ def create_app(
     profile_path=None,
     registry=None,
     mcp_stdio=None,
+    models_path=None,
+    workspace_root=None,
+    workspace_tools=None,
+    workspace_stdio=None,
     database_settings: DatabaseSettings | None = None,
     auth_settings: AuthSettings | None = None,
 ):
     """按配置装配应用，只有宿主在 mcp_stdio 登记的进程才可由 MCP 插件启动。"""
     path = Path(profile_path or os.getenv("AGENT_PROFILE") or DEFAULT_PROFILE)
     options = load_profile(path, registry=registry, local_tools=local_tools, mcp_stdio=mcp_stdio)
+    menu = models_path or os.getenv("AGENT_MODELS") or DEFAULT_MENU
+    profiles = Profiles(
+        workspace_root or os.getenv("AGENT_WORKSPACES"),
+        registry=registry,
+        local_tools=workspace_tools,
+        mcp_stdio=workspace_stdio,
+    )
     return build_personal_app(
         **options,
+        model_choices=load_choices(menu),
+        workspace_profiles=profiles,
         instructions=os.getenv("AGENT_P0_INSTRUCTIONS", ""),
         scope_resolver=scope_resolver,
         database_settings=database_settings,

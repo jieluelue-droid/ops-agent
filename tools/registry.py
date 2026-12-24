@@ -54,6 +54,11 @@ class ToolRegistry:
         for spec in specs:
             self.register(HttpTool(origin, spec, post))
 
+    @property
+    def has_providers(self) -> bool:
+        """告知宿主本轮是否需要打开动态工具连接。"""
+        return bool(self._providers)
+
     def add_provider(self, provider: SessionToolProvider):
         """登记连接工厂，应用装配期间不打开外部连接。"""
         self._providers.append(provider)

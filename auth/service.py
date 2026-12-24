@@ -55,7 +55,7 @@ class AuthService:
         self.passwords = Passwords(settings.hash_concurrency)
 
     async def register(self, data: Registration, source: str) -> UserProfile | None:
-        """注册全局账号，不创建企业或授予角色；并发重复注册由唯一键处理。"""
+        """在同一事务注册账号、创建个人空间和默认助手。并发重复注册由唯一键处理。"""
         await check_rate(self.db, self.settings, source)
         encoded = await self.passwords.hash(data.password)
         statement = (
@@ -68,7 +68,7 @@ class AuthService:
             .on_conflict_do_nothing(index_elements=[User.email_normalized])
             .returning(*_PUBLIC)
         )
-        async with self.db.authentication() as conn:
+        async with self.db.registration() as conn:
             row = (await conn.execute(statement)).mappings().one_or_none()
         return UserProfile.model_validate(row) if row else None
 
