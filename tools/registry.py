@@ -4,9 +4,12 @@ import asyncio
 import inspect
 import json
 import re
+from collections.abc import Iterable
+from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from copy import deepcopy
 from dataclasses import dataclass
 from functools import partial
+from typing import Protocol, runtime_checkable
 
 from jsonschema import Draft202012Validator
 from pydantic_core import to_jsonable_python
@@ -14,8 +17,19 @@ from pydantic_core import to_jsonable_python
 from transport.http import apost_json
 
 from .base import AgentTool, ToolContext, ToolError, error
-from .http import HttpTool, ToolSpec as ToolSpec, validate_origin
+from .http import HttpTool, ToolSpec, validate_origin
 from .schema import compile_parameters
+
+__all__ = ["SessionToolProvider", "ToolRegistry", "ToolSpec"]
+
+
+@runtime_checkable
+class SessionToolProvider(Protocol):
+    """带连接的工具提供方。宿主在同一个异步任务中打开和关闭它。"""
+
+    def open_tools(self) -> AbstractAsyncContextManager[Iterable[AgentTool]]:
+        """连接服务并返回本次执行可用的工具，退出上下文时释放连接。"""
+        ...
 
 
 @dataclass(frozen=True)
@@ -31,6 +45,7 @@ class ToolRegistry:
         """保留 Agent 内部工具名称，并按需批量加载 HTTP 工具。"""
         self._entries: dict[str, RegisteredTool] = {}
         self._names = {"ask_user", "set_task_context"}
+        self._providers: list[SessionToolProvider] = []
         if base_url is None:
             if specs:
                 raise ValueError("HTTP 工具需要设置 AGENT_P0_TOOL_URL")
@@ -38,6 +53,29 @@ class ToolRegistry:
         origin = validate_origin(base_url)
         for spec in specs:
             self.register(HttpTool(origin, spec, post))
+
+    def add_provider(self, provider: SessionToolProvider):
+        """登记连接工厂，应用装配期间不打开外部连接。"""
+        self._providers.append(provider)
+
+    async def bind_providers(self, stack: AsyncExitStack) -> "ToolRegistry":
+        """把动态工具注册到独立副本。全部校验通过后才交给当前任务。"""
+        if not self._providers:
+            return self
+        bound = ToolRegistry()
+        bound._entries = self._entries.copy()
+        bound._names = self._names.copy()
+        for provider in self._providers:
+            items = await stack.enter_async_context(provider.open_tools())
+            bound.register_all(items)
+        return bound
+
+    def register_all(self, items: Iterable[AgentTool]):
+        """按提供方给出的顺序检查工具实例，静态和动态工具使用相同规则。"""
+        for item in items:
+            if not isinstance(item, AgentTool):
+                raise ValueError("工具提供方必须返回 AgentTool 实例")  # noqa: TRY004  保留插件配置错误类型。
+            self.register(item)
 
     def register(self, tool: AgentTool):
         """注册只读工具时校验范围映射，防止配置错误导致限制失效。"""

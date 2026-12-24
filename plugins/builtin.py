@@ -13,7 +13,7 @@ from tools.http import HttpTool, validate_origin
 from transport.http import apost_json
 
 from .registry import PluginRegistry
-
+from .skills import DirectorySkills
 
 DEFAULT_MODEL_CONFIG = Path(__file__).resolve().parents[1] / "config" / "model.toml"
 
@@ -30,8 +30,8 @@ class MarkdownSkill:
         return self.text
 
 
-def builtin_registry(directory: Path, local_tools=()):
-    """创建应用的内置插件表，配置中的相对路径从对应 TOML 所在目录解析。"""
+def builtin_registry(directory: Path, local_tools=(), *, mcp_stdio=None):
+    """以 TOML 所在目录为基准装配插件，可信本地工具和进程由宿主提供。"""
     registry = PluginRegistry()
     registry.register("loop.react", ReactLoop)
     registry.register("loop.single_turn", SingleTurnLoop)
@@ -68,8 +68,22 @@ def builtin_registry(directory: Path, local_tools=()):
         """只使用配置中指定的本地文件，模型不能指定加载路径。"""
         return MarkdownSkill(directory / path)
 
+    def mcp_tools(servers):
+        """仅在显式启用 MCP 时导入 SDK，配置不能自行指定本机启动命令。"""
+        from .mcp import McpProvider
+
+        return McpProvider(servers, mcp_stdio)
+
+    def skill_directory(roots, include=None):
+        """将技能根目录按当前 TOML 所在位置解析，每个请求重新发现可信技能。"""
+        if not isinstance(roots, list) or not all(isinstance(p, str) and p.strip() for p in roots):
+            raise ValueError("技能根目录必须是路径列表")
+        return DirectorySkills([directory / path for path in roots], include)
+
     registry.register("model.configured", configured_model)
     registry.register("tools.http", http_tools)
+    registry.register("tools.mcp", mcp_tools)
     registry.register("skills.markdown", markdown)
+    registry.register("skills.directory", skill_directory)
     registry.register("evidence.memory", memory_evidence)
     return registry

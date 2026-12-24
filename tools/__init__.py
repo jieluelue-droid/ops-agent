@@ -2,6 +2,6 @@
 
 from .base import AgentTool, ToolContext, ToolError
 from .decorator import tool
-from .registry import ToolRegistry, ToolSpec
+from .registry import SessionToolProvider, ToolRegistry, ToolSpec
 
-__all__ = ["AgentTool", "ToolContext", "ToolError", "ToolRegistry", "ToolSpec", "tool"]
+__all__ = ["AgentTool", "SessionToolProvider", "ToolContext", "ToolError", "ToolRegistry", "ToolSpec", "tool"]

@@ -1,10 +1,11 @@
 """任务插件接口及默认组合。宿主负责装配，插件无需持有 Agent 或 Runtime。"""
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from typing import Protocol
 
 from evidence import EvidenceBatch
+from tools import AgentTool
 
 from .context import StructuredContext
 from .loop import ReactLoop
@@ -28,6 +29,18 @@ class ContextPlugin(Protocol):
 class SkillPlugin(Protocol):
     def instructions(self, turn: Turn) -> str | Awaitable[str]:
         """返回本轮需要的技能说明，不适用时返回空字符串。"""
+        ...
+
+
+class ToolSkillPlugin(SkillPlugin, Protocol):
+    """需要按需读取资料的技能可额外提供任务内工具，原有静态技能无需修改。"""
+
+    def skill_tools(self) -> Iterable[AgentTool]:
+        """提供当前任务专用的只读加载工具，返回内容不会登记为业务证据。"""
+        ...
+
+    def on_skill_result(self, call: Call, data: object) -> str | None | Awaitable[str | None]:
+        """宿主接受读取结果后再更新激活状态，可返回公开技能名用于执行轨迹。"""
         ...
 
 

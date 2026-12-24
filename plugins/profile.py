@@ -6,11 +6,10 @@ from pathlib import Path
 from pydantic import BaseModel, ConfigDict, Field
 
 from agent.contracts import RuntimePlugins
-from tools import AgentTool, ToolRegistry
+from tools import SessionToolProvider, ToolRegistry
 
 from .builtin import builtin_registry
 from .registry import PluginRegistry
-
 
 DEFAULT_PROFILE = Path(__file__).resolve().parents[1] / "config" / "agent.toml"
 
@@ -36,13 +35,14 @@ class Profile(BaseModel):
     plugins: dict[str, dict] = Field(default_factory=dict)
 
 
-def load_profile(path: str | Path = DEFAULT_PROFILE, *, registry: PluginRegistry | None = None, local_tools=()):
-    """加载并检查插件组合，返回可直接用于构建 Agent 的关键字参数。"""
+def load_profile(path: str | Path = DEFAULT_PROFILE, *, registry: PluginRegistry | None = None,
+                 local_tools=(), mcp_stdio=None):
+    """加载插件配置和宿主授权，返回可直接构建 Agent 的参数，暂不建立外部连接。"""
     path = Path(path).resolve()
     with path.open("rb") as file:
         profile = Profile.model_validate(tomllib.load(file))
     settings = profile.agent
-    available = builtin_registry(path.parent, local_tools)
+    available = builtin_registry(path.parent, local_tools, mcp_stdio=mcp_stdio)
     if registry is not None:
         available.include(registry)
     selected = set()
@@ -68,11 +68,14 @@ def load_profile(path: str | Path = DEFAULT_PROFILE, *, registry: PluginRegistry
         raise ValueError(f"配置了未启用的插件 {sorted(unused)}")
     tools = ToolRegistry()
     for provider in providers:
-        for item in provider():
-            if not isinstance(item, AgentTool):
-                raise ValueError("工具提供方必须返回 AgentTool 实例")
-            tools.register(item)
+        supplied = provider()
+        if isinstance(supplied, SessionToolProvider):
+            tools.add_provider(supplied)
+        else:
+            tools.register_all(supplied)
     model = model_factory()
-    return dict(model=model, tools=tools, plugins=plugins,
-                max_steps=settings.max_steps, max_seconds=settings.max_seconds,
-                max_tool_calls=settings.max_tool_calls, parallel_tools=getattr(model, "parallel_tool_calls", False))
+    return {
+        "model": model, "tools": tools, "plugins": plugins,
+        "max_steps": settings.max_steps, "max_seconds": settings.max_seconds,
+        "max_tool_calls": settings.max_tool_calls, "parallel_tools": getattr(model, "parallel_tool_calls", False),
+    }

@@ -3,15 +3,27 @@
 import asyncio
 import json
 from collections.abc import AsyncIterable
+from contextlib import AsyncExitStack
 from copy import deepcopy
 from datetime import UTC, datetime
 
 from evidence import EvidenceBatch
+from tools import ToolRegistry
 
 from .context import SET_CONTEXT, TaskContext
 from .contracts import RuntimePlugins
 from .events import invoke, invoke_adapter, logger
-from .types import Call, Message, ModelError, ModelRequest, Reply, State, ToolCalls, Turn
+from .skill_tools import SkillTools
+from .types import (
+    Call,
+    Message,
+    ModelError,
+    ModelRequest,
+    Reply,
+    State,
+    ToolCalls,
+    Turn,
+)
 
 SYSTEM = (
     "根据用户目标和已有证据回答。需要查证时调用已列出的工具，"
@@ -28,6 +40,10 @@ ASK = {
         "additionalProperties": False,
     },
 }
+
+
+class ToolProviderError(Exception):
+    """动态工具未能完整、安全地注册，当前请求不能继续使用工具。"""
 
 
 def error(code):
@@ -57,8 +73,8 @@ class AgentRuntime:
         self.decide = getattr(model, "adecide", None) or model.decide
         self.execute = getattr(tools, "aexecute", None) or tools.execute
         self.tools = tools
+        self._active_tools = tools
         self.scope_resolver = scope_resolver
-        self.bindings = getattr(tools, "scope_bindings", dict)
         self.events = events
         self.hooks = hooks
         self.parallel_tools = parallel_tools
@@ -69,18 +85,24 @@ class AgentRuntime:
         self.plugins = plugins or RuntimePlugins()
         self.pending_model: ModelRequest | None = None
 
+    def _create_plugins(self):
+        """在工作线程中创建本次请求的插件和技能工具，应用级工具表保持不变。"""
+        strategy, context, skills, evidence = self.plugins.create()
+        return strategy, context, skills, evidence, SkillTools(skills, self.tools)
+
     async def _start_request(self, state, text):
-        """重置请求范围和证据，创建插件。追问和模型重试不会经过这里。"""
+        """重置请求范围、技能和证据。追问和模型重试不会经过这里。"""
         state.task_context = TaskContext(text, text)
         state.evidence_store.reset()
         self.pending_model = None
         try:
-            parts = await asyncio.to_thread(self.plugins.create)
+            parts = await asyncio.to_thread(self._create_plugins)
         except Exception:
             state.problem = "plugin_init"
             self.finish(state, "failed", "任务插件初始化失败，请检查插件配置。", state.problem)
             return False
-        self.strategy, self.context, self.skills, self.evidence = parts
+        self.strategy, self.context, self.skills, self.evidence, self.skill_tools = parts
+        self._skill_problem = False
         return True
 
     def _remaining(self):
@@ -90,13 +112,15 @@ class AgentRuntime:
             raise TimeoutError
         return remaining
 
-    def _trace(self, state, kind, status, since, tool=None, reason=None):
-        """把当前步骤的状态、耗时和原因写入任务轨迹和应用日志。"""
+    def _trace(self, state, kind, status, since, tool=None, reason=None, *, skill=None):
+        """记录步骤状态、耗时和公开的技能名，文件路径和内容不进入轨迹。"""
         event = {
             "task_id": state.task_id, "step": state.step, "kind": kind,
             "status": status, "tool": tool, "reason": reason,
             "elapsed_ms": round((self.clock() - since) * 1000),
         }
+        if skill:
+            event["skill"] = skill
         state.trace.append(event)
         logger.info("agent_step", extra={"agent_event": event})
 
@@ -113,14 +137,18 @@ class AgentRuntime:
         await self.events.emit(state, "message_end", message=message)
 
     async def run(self, state: State, text: str | None):
-        """每次启动、恢复和重试分别计时，模型和插件都受本次运行总时限约束。"""
+        """启动、恢复和重试分别计时，暂停、报错和取消时也要关闭本轮工具连接。"""
         self.started = self.clock()
+        self._tool_stack = AsyncExitStack()
         try:
             async with asyncio.timeout(self.max_seconds):
                 await self.events.emit(state, "agent_start")
                 if state.step == 0 and not await self._start_request(state, text):
                     return
                 await self._run_turns(state, text)
+        except ToolProviderError:
+            state.problem = "tool_provider_error"
+            self.finish(state, "failed", "无法接入已配置的工具，请检查服务和工具授权。", state.problem)
         except TimeoutError:
             self.finish(state, "failed", "本轮处理已超时，现有证据不足以确认结果。", "time_budget")
         except ModelError as exc:
@@ -128,6 +156,34 @@ class AgentRuntime:
         except Exception:
             logger.exception("Unexpected agent error")
             self.finish(state, "failed", "任务执行异常，请稍后重试。", "agent_error")
+        finally:
+            # 结果已确定，关闭传输不应修改成功、超时或取消状态。
+            await self._close_tools()
+
+    async def _prepare_tools(self):
+        """首次需要工具时才发现动态工具，后续推理和直接调用共用本次注册结果。"""
+        if not isinstance(self.tools, ToolRegistry) or self._active_tools is not self.tools:
+            return
+        try:
+            bound = await self.tools.bind_providers(self._tool_stack)
+            if bound is not self.tools:
+                self.skill_tools.check_names(bound)
+                self._active_tools = bound
+        except Exception as exc:  # noqa: BLE001  插件异常仅记录类型，不泄漏连接参数。
+            logger.warning("工具提供方初始化失败 (%s)", type(exc).__name__)
+            raise ToolProviderError from None
+
+    async def _close_tools(self):
+        """恢复应用工具表，依次释放连接，避免将原任务的连接带到后续请求。"""
+        self._active_tools = self.tools
+        try:
+            await self._tool_stack.aclose()
+        except Exception as exc:  # noqa: BLE001  不向模型转发第三方提供方的清理异常。
+            logger.warning("工具提供方释放连接失败 (%s)", type(exc).__name__)
+
+    def bindings(self):
+        """每次按当前工具表核对范围，动态发现的工具也受宿主约束。"""
+        return getattr(self._active_tools, "scope_bindings", dict)()
 
     async def _user_input(self, state, text):
         """仅把当前任务的新输入交给宿主解析。范围发生冲突时停止，避免继续查旧目标。"""
@@ -191,21 +247,24 @@ class AgentRuntime:
                 return
             text = state.follow_ups.popleft()
             state.problem = ""
+            await self._close_tools()
             if not await self._start_request(state, text):
                 return
 
     def _turn(self, state):
-        """提供任务和证据引用的副本，插件无法通过快照修改已登记的观测。"""
-        return Turn(state.task_id, state.step, deepcopy(state.messages), state.task_context.snapshot(),
+        """创建本轮快照，补入当前任务已加载的技能资料，保护原消息和证据记录。"""
+        return Turn(state.task_id, state.step, self.skill_tools.messages(state.messages), state.task_context.snapshot(),
                     state.evidence_store.metadata())
 
     async def _next_step(self, state):
-        """重试中断的模型请求时复用原决策，避免有状态策略多推进一步。"""
+        """重试时复用原决策。仅在本轮模型允许选择工具时准备完整工具表。"""
         action = self.pending_model
         if action is None:
             action = await invoke_adapter(self.strategy.next_step, self._turn(state))
         self._remaining()
         if isinstance(action, ModelRequest):
+            if action.use_tools:
+                await self._prepare_tools()
             decision, streaming = await self._decide(state, action)
             return decision, streaming, action.intermediate
         if not isinstance(action, (Reply, Call, ToolCalls)):
@@ -213,9 +272,10 @@ class AgentRuntime:
         return action, False, False
 
     async def _decide(self, state, request):
-        """按配置准备本轮消息和工具。技能说明只加入本次模型请求，不写回任务历史。"""
+        """按需提供技能目录和调用入口，纯文本推理仍可使用静态技能。"""
         messages = await invoke_adapter(self.context.prepare, self._turn(state))
-        guidance = [await invoke_adapter(skill.instructions, self._turn(state)) for skill in self.skills]
+        guidance = [await invoke_adapter(skill.instructions, self._turn(state)) for skill in self.skills
+                    if request.use_tools or not hasattr(skill, "skill_tools")]
         if not isinstance(messages, list) or not all(isinstance(text, str) for text in guidance):
             raise ModelError("plugin_protocol")
         if request.instructions:
@@ -229,7 +289,7 @@ class AgentRuntime:
             await asyncio.sleep(0)
             definitions = []
             if request.use_tools:
-                definitions = [*self.tools.definitions(), deepcopy(ASK)]
+                definitions = [*self._active_tools.definitions(), *self.skill_tools.registry.definitions(), deepcopy(ASK)]
                 if self.context.structured:
                     definitions.append(deepcopy(SET_CONTEXT))
             self.pending_model = request
@@ -274,7 +334,7 @@ class AgentRuntime:
         """处理模型这轮提出的工具调用。
 
         追问和上下文更新必须单独调用。待确认的范围先回填工具结果，再由程序发起追问。
-        保留各工具实际完成时间，按调用顺序登记成功的业务观测并写回历史。
+        技能读取按顺序执行。仅业务调用登记证据，工具调用与回执始终按原顺序配对。
         """
         calls = batch.calls
         asking = any(call.name == "ask_user" for call in calls)
@@ -293,8 +353,12 @@ class AgentRuntime:
             blocked = "invalid_context_batch"
         elif updating and not self.context.structured:
             blocked = "tool_unavailable"
-        sequential = getattr(self.tools, "requires_sequential", None)
+        # 策略也能直接提交工具请求。先拦截超额、非法批次和纯追问，再发现动态工具。
+        if not blocked and any(call.name not in self.skill_tools for call in calls):
+            await self._prepare_tools()
+        sequential = getattr(self._active_tools, "requires_sequential", None)
         if (self.parallel_tools and len(calls) > 1
+                and not any(c.name in self.skill_tools for c in calls)
                 and not (sequential and any(sequential(c.name) for c in calls))):
             try:
                 async with asyncio.TaskGroup() as group:
@@ -306,26 +370,37 @@ class AgentRuntime:
             completed = [await self._execute(state, c, blocked) for c in calls]
         results = []
         for call, (result, collected_at) in zip(calls, completed, strict=True):
-            if self.evidence is not None and not asking and not updating and result["status"] == "ok":
+            if (self.evidence is not None and not asking and not updating
+                    and call.name not in self.skill_tools and result["status"] == "ok"):
                 result = await self._process_evidence(state, call, result, collected_at)
             results.append(result)
-        problem = next((r["code"] for r in results if r.get("code")), "")
-        if not updating or not state.problem or state.problem in ("invalid_context_batch", "invalid_task_context"):
-            state.problem = problem
+        self._record_problem(state, calls, results, updating)
         for call, result in zip(calls, results, strict=True):
             await self._append(state, {
                 "role": "tool", "tool_call_id": call.id,
-                "content": json.dumps(result, ensure_ascii=False),
+                "content": self.skill_tools.receipt(call.name, result, len(state.messages)),
             })
         if updating and state.task_context.pending_scope and state.step < self.max_steps:
             await self._pause(state, state.task_context.question(), "set_task_context", "confirm_scope")
 
+    def _record_problem(self, state, calls, results, updating):
+        """技能读取只能修复技能自身的失败，同批出现业务错误时优先保留业务错误。"""
+        if updating and state.problem and state.problem not in ("invalid_context_batch", "invalid_task_context"):
+            return
+        ordinary = [r for call, r in zip(calls, results, strict=True) if call.name not in self.skill_tools]
+        if not ordinary and state.problem and not self._skill_problem:
+            return
+        problem = next((r["code"] for r in ordinary if r.get("code")), "")
+        state.problem = problem or next((r["code"] for r in results if r.get("code")), "")
+        self._skill_problem = bool(state.problem and not problem)
+
     async def _execute(self, state, call, blocked):
-        """执行调用并记录结果到达时间，避免并行等待或证据校验改变采集时间。"""
+        """执行调用、确认宿主接受的技能结果，并按实际完成时间记录工具轨迹。"""
         started = self.clock()
         info = {"tool": call.name, "call_id": call.id}
         await self.events.emit(state, "tool_execution_start", **info)
         result = error("aborted")
+        skill = None
         try:
             await asyncio.sleep(0)  # 允许订阅者在执行前取消
             if blocked:
@@ -335,13 +410,15 @@ class AgentRuntime:
                 result = state.task_context.propose(call.arguments, protected)
             else:
                 result = await self._dispatch(state, call)
+                if call.name in self.skill_tools:
+                    result, skill = await self.skill_tools.confirm(call, result)
             return result, datetime.now(UTC)
         finally:
-            self._trace(state, "tool", result["status"], started, call.name, result.get("code"))
+            self._trace(state, "tool", result["status"], started, call.name, result.get("code"), skill=skill)
             await self.events.emit(state, "tool_execution_end", **info, status=result["status"])
 
     async def _dispatch(self, state, call):
-        """前置回调结束后核对真实范围，执行工具并检查最终输出协议。"""
+        """先执行宿主拦截和范围检查，再分发到任务内技能工具或共享业务工具。"""
         if self.hooks.before_tool_call:
             try:
                 block = await invoke(self.hooks.before_tool_call, call)
@@ -358,8 +435,9 @@ class AgentRuntime:
                 return rejection
         timeout = self._remaining()
         try:
-            if hasattr(self.tools, "aexecute_call"):
-                result = await self.tools.aexecute_call(call, timeout, self._progress(state, call))
+            registry = self.skill_tools.registry if call.name in self.skill_tools else self._active_tools
+            if hasattr(registry, "aexecute_call"):
+                result = await registry.aexecute_call(call, timeout, self._progress(state, call))
             else:
                 result = await invoke_adapter(self.execute, call.name, call.arguments, timeout)
             if isinstance(result, AsyncIterable):

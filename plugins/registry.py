@@ -6,12 +6,12 @@ from collections.abc import Callable, Iterable
 from copy import deepcopy
 from typing import Protocol
 
-from tools import AgentTool
+from tools import AgentTool, SessionToolProvider
 
 
 class ToolProvider(Protocol):
-    def __call__(self, **options) -> Iterable[AgentTool]:
-        """提供只读工具，由宿主统一检查名称、参数结构、范围和执行方式。"""
+    def __call__(self, **options) -> Iterable[AgentTool] | SessionToolProvider:
+        """提供静态工具集合或按执行建立连接的工具提供方。"""
         ...
 
 
@@ -52,8 +52,8 @@ class PluginRegistry:
             methods = {"loop": ("next_step",), "context": ("prepare",), "skills": ("instructions",),
                        "evidence": ("process",), "model": ("adecide", "decide")}
             if kind == "tools":
-                if not isinstance(plugin, Iterable) or isinstance(plugin, (str, bytes, dict)):
-                    raise ValueError(f"插件 {key} 需要提供可迭代的工具集合")
+                if not isinstance(plugin, (Iterable, SessionToolProvider)) or isinstance(plugin, (str, bytes, dict)):
+                    raise ValueError(f"插件 {key} 需要提供工具集合或 open_tools 接口")
             elif not any(callable(getattr(plugin, method, None)) for method in methods[kind]):
                 raise ValueError(f"插件 {key} 缺少所需接口")
             if kind == "context" and not isinstance(getattr(plugin, "structured", None), bool):
