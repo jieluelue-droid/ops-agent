@@ -129,6 +129,13 @@ class ToolRegistry:
                                 "parameters": deepcopy(entry.validator.schema)})
         return definitions
 
+    def kind(self, name):
+        """给执行记录提供来源类别，不泄漏工具对象和连接配置。"""
+        entry = self._entries.get(name)
+        if not entry:
+            return "unknown"
+        return getattr(entry.tool, "source_kind", "python")
+
     def requires_sequential(self, name):
         """查询工具是否要求整批串行执行，未知工具留给执行阶段拒绝。"""
         entry = self._entries.get(name)

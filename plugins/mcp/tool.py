@@ -34,6 +34,8 @@ def result_data(result: types.CallToolResult):
 class McpTool(AgentTool):
     """绑定一个已经过授权检查的远程工具，模型只能传递其业务参数。"""
 
+    source_kind = "mcp"
+
     def __init__(self, server: str, settings: ServerSettings, session: ClientSession, item: types.Tool,
                  worker: asyncio.Task):
         """保留远端工具名，复用宿主的参数校验、范围检查、调用预算和证据链路。"""

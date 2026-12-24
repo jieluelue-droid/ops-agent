@@ -1,9 +1,13 @@
 """Chat Completions 的请求与响应转换。"""
 
-from agent.types import Call as Call, ModelError as ModelError, Reply, ToolCalls
+from agent.types import Call as Call
+from agent.types import ModelError as ModelError
+from agent.types import Reply, ToolCalls
 
 from .base import ModelClient, parse_function
-from .config import ModelSettings as ModelSettings, load_chat_model as load_chat_model
+from .config import ModelSettings as ModelSettings
+from .config import load_chat_model as load_chat_model
+from .streaming import chat_chunks
 
 
 def parse_call(call):
@@ -15,6 +19,9 @@ def parse_call(call):
 
 
 class ChatModel(ModelClient):
+    chunks = staticmethod(chat_chunks)
+    include_usage = True
+
     def build_payload(self, messages, tools):
         """用 messages 和嵌套的 function 字段构造 Chat Completions 请求。"""
         payload = {"model": self.model, "messages": messages}

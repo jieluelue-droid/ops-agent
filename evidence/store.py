@@ -17,6 +17,17 @@ class EvidenceStore:
         self._records: dict[str, Evidence] = {}
         self._next_id = 1
 
+    @classmethod
+    def restore(cls, task_id: str, records: list[Evidence]) -> EvidenceStore:
+        """按原编号重建本任务的证据和下一个可用编号。"""
+        store = cls()
+        for item in records:
+            if item.task_id != task_id or item.id in store._records:
+                raise ValueError("证据与任务不匹配")
+            store._records[item.id] = item
+            store._next_id = max(store._next_id, int(item.id[1:]) + 1)
+        return store
+
     def reset(self):
         """排队请求开始时清空旧记录，保留编号进度，避免旧消息中的编号指向新数据。"""
         self._records.clear()

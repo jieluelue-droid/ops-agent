@@ -105,6 +105,29 @@ def sidebar(api: Api) -> tuple[dict, Inbox, str]:
         if st.button("新建对话", icon=":material/add:", width="stretch", type="primary"):
             inbox.current = None
             st.rerun()
+        root = f"/tenants/{space['id']}/conversations"
+        archived = st.toggle("查看已归档", key=f"archived-{space['member_id']}")
+        status = "archived" if archived else "active"
+        page_key = f"history-offset-{space['member_id']}-{status}"
+        offset = state.setdefault(page_key, 0)
+        try:
+            rows = api.get(root, status=status, offset=offset, limit=51)
+        except ApiError as exc:
+            if exc.status != 404:
+                raise
+            rows = []
+        if archived != state.get(f"last-archived-{space['member_id']}", False):
+            inbox.current = None
+            state[f"last-archived-{space['member_id']}"] = archived
+        inbox.sync(rows[:50])
+        if offset and st.button("上一页"):
+            state[page_key] = max(0, offset - 50)
+            inbox.current = None
+            st.rerun()
+        if len(rows) > 50 and st.button("下一页"):
+            state[page_key] = offset + 50
+            inbox.current = None
+            st.rerun()
         if inbox.recent:
             ids = list(reversed(inbox.recent))
             inbox.current = st.selectbox(
@@ -117,7 +140,7 @@ def sidebar(api: Api) -> tuple[dict, Inbox, str]:
         with st.expander("会话编号"):
             if inbox.current:
                 st.code(inbox.current, language=None)
-            st.caption("可凭编号恢复本空间的私聊。后端重启后会话清空。")
+            st.caption("可凭编号打开本空间的历史私聊。")
             with st.form("restore", clear_on_submit=True, border=False):
                 value = st.text_input("输入会话编号", max_chars=36)
                 if st.form_submit_button("打开对话"):
@@ -126,7 +149,7 @@ def sidebar(api: Api) -> tuple[dict, Inbox, str]:
                     except ValueError:
                         st.error("请输入有效的会话编号。")
                     else:
-                        items = api.get(f"/tenants/{space['id']}/conversations/{cid}")["messages"]
-                        inbox.open(cid, items[0]["text"] if items else "")
+                        item = api.get(f"{root}/{cid}")
+                        inbox.open(cid, item["title"])
                         st.rerun()
     return space, inbox, page

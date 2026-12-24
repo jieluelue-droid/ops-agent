@@ -23,6 +23,7 @@ from .types import (
     State,
     ToolCalls,
     Turn,
+    Usage,
 )
 
 SYSTEM = (
@@ -75,6 +76,10 @@ class AgentRuntime:
                  scope_resolver=None, *, plugins=None, max_tool_calls=None):
         """固定执行边界。每个请求单独构造有状态的插件，追问和重试复用原实例。"""
         self.decide = getattr(model, "adecide", None) or model.decide
+        self.complete = getattr(model, "complete", None)
+        self.stream = getattr(model, "astream", None)
+        self.streaming = False
+        self.recovery = None
         self.execute = getattr(tools, "aexecute", None) or tools.execute
         self.tools = tools
         self._active_tools = tools
@@ -88,6 +93,11 @@ class AgentRuntime:
         self.clock = clock
         self.plugins = plugins or RuntimePlugins()
         self.pending_model: ModelRequest | None = None
+
+    async def _record(self, state, kind, **data):
+        """等待宿主确认关键记录已保存，允许独立运行时省略记录器。"""
+        if self.hooks.journal:
+            return await invoke(self.hooks.journal, state, kind, data)
 
     async def _authorize(self):
         """外部执行前向宿主复核。检查异常时也停止，不把内部原因交给模型。"""
@@ -118,6 +128,20 @@ class AgentRuntime:
         self.strategy, self.context, self.skills, self.evidence, self.skill_tools = parts
         self._skill_problem = False
         return True
+
+    async def restore_plugins(self, state, saved):
+        """按授权配置重新创建插件，仅恢复插件主动导出的 JSON 数据。"""
+        parts = await asyncio.to_thread(self._create_plugins)
+        self.strategy, self.context, self.skills, self.evidence, self.skill_tools = parts
+        self._skill_problem = saved["skill_problem"]
+        for plugin, value in zip(self.active_plugins(), saved["plugins"], strict=True):
+            if value is not None:
+                await invoke_adapter(plugin.restore, value)
+        await self.skill_tools.restore(state.messages, saved["skills"])
+
+    def active_plugins(self):
+        """固定插件顺序，确保快照与原版本的插件逐项匹配。"""
+        return (self.strategy, self.context, *self.skills, self.evidence)
 
     def _remaining(self):
         """计算本次执行还剩多少秒。如果时间已用完，抛出超时异常。"""
@@ -228,11 +252,13 @@ class AgentRuntime:
         """
         while True:
             while True:
-                if state.step >= self.max_steps:
+                recovery, self.recovery = self.recovery, None
+                if not recovery and state.step >= self.max_steps:
                     return self.finish(state, "failed", "已达到本任务步数上限，现有证据不足以确认结果。",
                                        "step_budget")
                 self._remaining()
-                state.step += 1
+                if not recovery:
+                    state.step += 1
                 await self.events.emit(state, "turn_start")
                 try:
                     if text is not None:
@@ -242,16 +268,22 @@ class AgentRuntime:
                     for _ in range(len(state.steering)):
                         if not await self._user_input(state, state.steering.popleft()):
                             return
-                    decision, streaming, intermediate = await self._next_step(state)
+                    if isinstance(recovery, ToolCalls):
+                        decision, streaming, intermediate = recovery, False, False
+                    else:
+                        decision, streaming, intermediate = await self._next_step(state)
                     if isinstance(decision, Reply):
                         await self._append(state, {"role": "assistant", "content": decision.text},
                                            started=streaming)
                     else:
                         batch = ToolCalls((decision,)) if isinstance(decision, Call) else decision
-                        if state.tool_calls + len(batch.calls) > self.max_tool_calls:
+                        replay_batch = isinstance(recovery, ToolCalls)
+                        if not replay_batch and state.tool_calls + len(batch.calls) > self.max_tool_calls:
                             state.problem = "tool_budget"
                             return self.finish(state, "failed", "已达到本任务工具调用上限。", state.problem)
-                        state.tool_calls += len(batch.calls)
+                        if not replay_batch:
+                            state.tool_calls += len(batch.calls)
+                            await self._record(state, "batch", batch=batch)
                         await self._tools(state, batch, streaming)
                     self._remaining()
                 finally:
@@ -313,12 +345,24 @@ class AgentRuntime:
                 if self.context.structured:
                     definitions.append(deepcopy(SET_CONTEXT))
             self.pending_model = request
+            await self._record(state, "model_start", request=request)
             await self._authorize()
-            decision = await invoke_adapter(self.decide, messages, definitions, self._remaining())
+            self._usage = None
+            if self.streaming and self.stream:
+                decision = await invoke_adapter(self.stream, messages, definitions, self._remaining())
+            elif self.complete:
+                decision, self._usage = await invoke_adapter(self.complete, messages, definitions, self._remaining())
+            else:
+                decision = await invoke_adapter(self.decide, messages, definitions, self._remaining())
             streaming = isinstance(decision, AsyncIterable)
             if streaming:
                 await self.events.emit(state, "message_start", message={"role": "assistant", "content": ""})
-                decision = await self._read_stream(state, decision)
+                stream = decision
+                try:
+                    decision = await self._read_stream(state, stream, visible=not request.intermediate)
+                finally:
+                    if hasattr(stream, "aclose"):
+                        await stream.aclose()
             if not isinstance(decision, Reply) and (
                 not request.use_tools or not isinstance(decision, (Call, ToolCalls))
             ):
@@ -327,18 +371,23 @@ class AgentRuntime:
             self._trace(state, "model", "error", started, reason=str(exc))
             raise
         self._trace(state, "model", "ok", started)
+        if self._usage:
+            state.trace[-1].update(input_tokens=self._usage.input_tokens, output_tokens=self._usage.output_tokens)
         self._remaining()
         self.pending_model = None
         return decision, streaming
 
-    async def _read_stream(self, state, stream):
+    async def _read_stream(self, state, stream, *, visible=True):
         """把模型陆续生成的文字发给订阅者，等输出结束后再取出完整回答或工具调用。"""
         final = None
         async for item in stream:
             if final is not None:
                 raise ModelError("model_protocol")
-            if isinstance(item, str):
-                await self.events.emit(state, "message_update", update=item)
+            if isinstance(item, Usage):
+                self._usage = item
+            elif isinstance(item, str):
+                if visible:
+                    await self.events.emit(state, "message_update", update=item)
             else:
                 final = item
         return final
@@ -365,6 +414,7 @@ class AgentRuntime:
             question = args.get("question")
             if (set(args) == {"question"} and isinstance(question, str)
                     and question.strip() and len(question) <= 2000 and state.step < self.max_steps):
+                await self._record(state, "question", call=calls[0])
                 return await self._pause(state, question.strip(), "ask_user", "clarification",
                                          streaming=streaming)
 
@@ -410,13 +460,14 @@ class AgentRuntime:
                 and not (sequential and any(sequential(c.name) for c in calls))):
             try:
                 async with asyncio.TaskGroup() as group:
-                    jobs = [group.create_task(self._execute(state, c, blocked)) for c in calls]
+                    jobs = [group.create_task(self._execute(state, c, blocked, i))
+                            for i, c in enumerate(calls)]
             except* TimeoutError:
                 raise TimeoutError from None
             except* AccessDenied:
                 raise AccessDenied from None
             return [job.result() for job in jobs]
-        return [await self._execute(state, c, blocked) for c in calls]
+        return [await self._execute(state, c, blocked, i) for i, c in enumerate(calls)]
 
     def _record_problem(self, state, calls, results, updating):
         """技能读取只能修复技能自身的失败，同批出现业务错误时优先保留业务错误。"""
@@ -429,15 +480,23 @@ class AgentRuntime:
         state.problem = problem or next((r["code"] for r in results if r.get("code")), "")
         self._skill_problem = bool(state.problem and not problem)
 
-    async def _execute(self, state, call, blocked):
+    async def _execute(self, state, call, blocked, index):
         """执行调用、确认宿主接受的技能结果，并按实际完成时间记录工具轨迹。"""
         started = self.clock()
         info = {"tool": call.name, "call_id": call.id}
+        internal = call.name in ("ask_user", "set_task_context")
+        source = "control" if internal else "skill" if call.name in self.skill_tools else (
+            getattr(self._active_tools, "kind", lambda name: "unknown")(call.name)
+        )
+        saved = await self._record(state, "tool_start", call=call, index=index, source=source)
         await self.events.emit(state, "tool_execution_start", **info)
         result = error("aborted")
         skill = None
         try:
             await asyncio.sleep(0)  # 允许订阅者在执行前取消
+            if saved is not None and source not in ("control", "skill"):
+                result, collected_at = saved
+                return result, collected_at
             if blocked:
                 result = error(blocked)
             elif call.name == "set_task_context":
@@ -447,12 +506,16 @@ class AgentRuntime:
                 result = await self._dispatch(state, call)
                 if call.name in self.skill_tools:
                     result, skill = await self.skill_tools.confirm(call, result)
-            return result, datetime.now(UTC)
+            collected_at = datetime.now(UTC)
+            await self._record(state, "tool_end", call=call, result=result, collected_at=collected_at,
+                               source=source)
+            return result, collected_at
         except AccessDenied:
             result = error("access_denied")
             raise
         finally:
             self._trace(state, "tool", result["status"], started, call.name, result.get("code"), skill=skill)
+            state.trace[-1]["call_id"] = call.id
             await self.events.emit(state, "tool_execution_end", **info, status=result["status"])
 
     async def _dispatch(self, state, call):
@@ -511,6 +574,7 @@ class AgentRuntime:
         except Exception:
             processed = error("evidence_error")
         self._trace(state, "evidence", processed["status"], started, call.name, processed.get("code"))
+        state.trace[-1]["call_id"] = call.id
         return processed
 
     def _progress(self, state, call):

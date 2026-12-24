@@ -4,7 +4,7 @@
 
 平台启动时先读取 [插件配置](config/agent.toml)，默认的 `configured` 模型插件读取 [模型配置](config/model.toml)。部署人员将 `url` 改为完整的请求地址，`name` 改为供应商的模型 ID，在服务端设置密钥环境变量，修改后重启。终端用户只需[选择模型](#选择模型与开始对话)。
 
-首次运行或更新依赖后，在项目根目录执行 `uv sync --locked`。默认不附带业务技能，MCP 需要显式配置。当前会话和证据留在进程内，重启后清空。Milvus 暂缓。
+首次运行或更新依赖后，在项目根目录执行 `uv sync --locked`。默认不附带业务技能，MCP 需要显式配置。升级到 `0004_conversations` 后，完整服务通过 PostgreSQL 保存会话、执行记录、证据和检查点。Milvus 暂缓。
 
 数据库使用 PostgreSQL 18、SQLAlchemy 2.x 和 asyncpg。新环境按 [建库与迁移说明](sql/README.md) 完成首次初始化。从 `0001_initial` 升级的环境需要先创建认证账号，再执行 `uv run alembic upgrade head`。FastAPI 生命周期管理连接池，启动时不自动建表。默认连接地址、账号和超时见 [数据库配置](config/database.toml)。密码从环境或 PostgreSQL 密码文件读取。
 
@@ -34,7 +34,7 @@ max_tokens = 1024
 request_timeout_seconds = 15
 ```
 
-现有 Python 和 HTTP 工具无需改写。Responses 适配器使用 `store=false`，由应用按原顺序回传工具调用及其关联的推理项，再按 `call_id` 追加工具结果。当前支持非流式 JSON 请求和自定义函数工具。
+现有 Python 和 HTTP 工具无需改写。Responses 适配器使用 `store=false`，由应用按原顺序回传工具调用及其关联的推理项，再按 `call_id` 追加工具结果。两种协议都支持 JSON 和 SSE，完整接收函数参数并确认上游结束后才执行。
 
 ```powershell
 .\.venv\Scripts\python.exe -m uvicorn personal:create_app --factory --host 127.0.0.1 --port 8765
@@ -61,7 +61,7 @@ uv run uvicorn personal:create_auth_app --factory --host 127.0.0.1 --port 8765
 
 重复注册返回 409，登录密码错误、账号不存在或停用统一返回 401。校验失败返回 422，认证存储不可用返回 503。限流时返回 429，按 `Retry-After` 指定的秒数稍后重试。注册默认开放，可按部署要求关闭。
 
-密码通过 Argon2id 加盐哈希。每次登录会替换当前浏览器原有的登录令牌，数据库只保存令牌摘要。退出不会影响其他设备。停用账号或替换密码哈希会撤销原有登录，恢复账号不会恢复旧登录。用户登录状态可以跨服务重启保留，对话数据仍保存在当前进程内。
+密码通过 Argon2id 加盐哈希。每次登录会替换当前浏览器原有的登录令牌，数据库只保存令牌摘要。退出不会影响其他设备。停用账号或替换密码哈希会撤销原有登录，恢复账号不会恢复旧登录。用户登录状态、对话和任务可以跨服务重启保留。
 
 | 环境变量 | 默认值 | 作用 |
 | --- | --- | --- |
@@ -383,7 +383,7 @@ rows = state.evidence_store.list(tool_name="inspect")  # 也可用 call_id 筛�
 refs = state.evidence_store.metadata()
 ```
 
-策略通过 `turn.evidence` 查看当前请求的引用。会话回复和任务查询仅在有记录时返回 `evidence` 元数据，不额外返回工具原文。范围、来源和限制说明会显示给调用方，避免映射敏感字段。任务完成后，会话中只保留引用快照。证据库在内存中，追问和重试复用，新的 `prompt` 重新编号。排队的 `follow_up` 清空前一问题的记录并继续编号，避免与同一任务历史中的编号混淆。
+策略通过 `turn.evidence` 查看当前请求的引用。会话回复和任务查询仅在有记录时返回 `evidence` 元数据，不额外返回工具原文。范围、来源和限制说明会显示给调用方，避免映射敏感字段。任务完成后，会话中只保留引用快照。独立运行时证据在内存中。空间会话将观测写入 `evidence_records`，通过调用主键关联原始工具，追问和恢复时保留编号和采集时间。新的 `prompt` 重新编号。排队的 `follow_up` 清空前一问题的记录并继续编号，避免与同一任务历史中的编号混淆。
 
 ### 接入业务校验
 
@@ -529,7 +529,7 @@ Python 工具使用 `@tool(scope_bindings={"environment": "env"})`，类工具�
 | `evidence/` | 工具观测映射、校验接口、任务内证据登记和查询。 |
 | `auth/` | 全局账号、密码哈希、登录撤销、身份校验和频率限制。 |
 | `tenants/` | 成员与审计、平台模型清单、助手发布、资源装配和运行授权。 |
-| `conversations/` | 已登录用户的会话 API、归属检查和内存存储。 |
+| `conversations/` | 会话、投递、执行记录、检查点、取消和流式接口。 |
 | `database/` | PostgreSQL 配置、异步连接池、事务、租户身份检查、ORM 映射和 Alembic 迁移。 |
 | `sql/` | 每个模块的建表或增量脚本、授权策略及回退脚本。 |
 | `models/` | 模型配置、Chat Completions 和 Responses 协议适配。 |
@@ -570,7 +570,7 @@ async def run(model, tools, text):
 | [事件订阅](agent/events.py) | 可订阅运行、轮次、消息和工具执行的开始与结束事件，以及 `waiting_input`。监听器可同步或异步，须及时返回。 |
 | 增量更新 | 自定义模型异步生成器可先产生文本增量，最后产生完整决策。工具异步生成器可先产生进度字典，最后产生带 `status` 的结果。只有最终消息写入上下文。 |
 
-两种模型适配器目前都读取完整 JSON。HTTP 接口仍返回完整回复。中途控制、事件订阅和主动重试通过 Python 接口使用。会话和暂停任务保存在单进程内存中，重启后清空。
+独立 Python 调用默认返回完整结果。空间会话的 `/messages` 使用普通请求，`/messages/stream` 使用 SSE。实时显示与最终提交分离，完整服务只把当前运行协程和临时增量留在进程内。
 
 ## 会话 API
 
@@ -580,12 +580,27 @@ async def run(model, tools, text):
 |---|---|
 | GET `/health` | 仅探测服务进程。 |
 | GET `/ready` | 验证业务与认证连接、角色、租户表的强制行级安全和迁移版本。成功返回 200，否则返回 503。 |
-| POST `/conversations` | 为当前成员创建私聊，可传 `agent_code` 和 `model_id`。 |
+| POST `/conversations` | 为当前成员创建私聊，可传 `agent_code`、`model_id` 和 `title`。 |
+| GET `/conversations` | 列出会话。支持 `status=active/archived/all`、`offset` 和 `limit`，默认最近 50 条活动会话。 |
+| PATCH `/conversations/{cid}` | 传 `{"title":"资料整理"}` 改名，或传 `{"status":"archived"}` 归档，传 `{"status":"active"}` 恢复。归档前需完成或取消活动任务。 |
 | POST `/conversations/{cid}/messages` | 用 `message_id` 和 `text` 发消息，可传 `model_id`。同编号同内容重发时复用已记录的回复。 |
-| GET `/conversations/{cid}` | 查询当前会话的对话历史。 |
+| POST `/conversations/{cid}/messages/stream` | 请求体与普通发消息一致，按 SSE 格式返回进度和终态。 |
+| GET `/conversations/{cid}` | 返回历史、模型和 `active_task`。可传 `limit` 取最近消息，下一页用 `before=上次的next_before`。 |
+| GET `/conversations/{cid}/tasks/{task}/events` | 用 `after` 和 `limit` 增量读取执行轨迹、工具状态和已报告的 Token 数。 |
+| POST `/conversations/{cid}/tasks/{task}/resume` | 重新认领中断的任务，返回完整结果，原进程仍在执行时复用原任务。 |
+| POST `/conversations/{cid}/tasks/{task}/cancel` | 停止执行或取消追问，重复取消返回同一结果。已完成的外部操作无法撤回。 |
 | GET `/conversations/{cid}/tasks/{task}` | 查看任务最近的回复和执行轨迹。 |
 
 Agent 追问时返回 `waiting_input`。用新消息编号在原会话中补充信息，Agent 沿用原任务编号。
+
+### 断线、重启与流式回复
+
+- 断线后使用相同的 `message_id`、正文和模型参数重发。已完成的请求读取首次回复，运行中的请求加入同一任务。相同编号换正文或更改模型参数会返回 409。其他消息需等待当前执行结束。
+- 进程退出后，读取会话的 `active_task`。处于 `waiting_input` 时用新编号补充回答。运行中断且 `recoverable=true` 时调用 `resume`，也可以原样重发消息。正常退出主动释放租约，进程意外停止后最长约 12 秒可接管。每条投递含首次执行最多认领 5 次。恢复由请求触发。
+- 内核在模型请求前、工具批次前和追问时保存 JSON 检查点。恢复会重建已授权的插件、任务范围、证据和工具上下文，重用剩余步数。恢复时可能重新请求尚未完成的模型推理，可能产生额外用量。业务工具已完成则复用原结果，开始后未留下结果则标记 `outcome_unknown`，不自动重发这次调用。自定义有状态插件应实现 `checkpoint()` 和 `restore(data)` 并只保存必要的 JSON 状态。
+- 流式请求返回 `text/event-stream`。用支持 POST 的流式 HTTP 客户端读取。每帧由 `event` 和一行 JSON `data` 组成，空行结束。首帧 `start` 提供 `task_id` 和 `model_id`，`turn_start` 表示新一轮，`delta.text` 是本轮文字。工具事件为 `tool_start`、`tool_update`、`tool_end`，按 `step` 和 `call_id` 区分并发调用。
+- `final` 返回与普通接口一致的完整回复，结合 `phase` 判断结果。供应商实际报告的用量在 `usage` 中，缺失时不估算。连接已经建立后出错会收到 `error`。心跳注释可以忽略。增量不入库，重新连接可获取最终结果，先前文字片段不逐条重放。
+- 反向代理需关闭 SSE 响应缓冲。工具主动上报的进度只应包含可公开的信息，密钥通过宿主注入。任务记录和检查点包含业务数据，应按空间设置数据访问和备份策略。
 
 ## 本地回归
 

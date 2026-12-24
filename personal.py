@@ -9,7 +9,6 @@ from fastapi.responses import JSONResponse
 from agent import Agent
 from auth import AuthService, AuthSettings, mount_auth
 from conversations.routes import mount_conversations
-from conversations.store import MemoryStore
 from database import Database, DatabaseSettings
 from plugins import DEFAULT_PROFILE, load_profile
 from plugins.builtin import DEFAULT_MODEL_CONFIG
@@ -34,7 +33,11 @@ def create_auth_app(
             auth = AuthService(database, auth_settings or AuthSettings())
             yield {"database": database, "auth": auth}
         finally:
-            await database.close()
+            try:
+                if runs := getattr(_app.state, "runs", None):
+                    await runs.close()
+            finally:
+                await database.close()
 
     app = FastAPI(title="个人 Agent", redoc_url=None, lifespan=lifespan)
 
@@ -90,7 +93,7 @@ def build_personal_app(
     app.state.model_menu = ModelMenu(model, model_choices)
     app.state.profiles = workspace_profiles or Profiles()
     app.include_router(agent_router)
-    mount_conversations(app, MemoryStore())
+    mount_conversations(app)
     return app
 
 

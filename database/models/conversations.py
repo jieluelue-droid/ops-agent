@@ -25,6 +25,7 @@ class Conversation(MutableRecord, TenantRecord):
     __table_args__ = (
         CheckConstraint("status IN ('active', 'archived')"),
         CheckConstraint("next_seq > 0"),
+        CheckConstraint("model_id ~ '^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$'"),
         UniqueConstraint("tenant_id", "id"),
         UniqueConstraint("tenant_id", "id", "agent_id", "owner_member_id"),
         tenant_reference("owner_member_id", "tenant_members"),
@@ -39,6 +40,7 @@ class Conversation(MutableRecord, TenantRecord):
     )
 
     owner_member_id: Mapped[UUID]
+    model_id: Mapped[str] = mapped_column(server_default="default")
     agent_id: Mapped[UUID]
     title: Mapped[str | None]
     status: Mapped[str] = mapped_column(server_default="active")
@@ -56,6 +58,7 @@ class Task(MutableRecord, TenantRecord):
         CheckConstraint("request_no > 0"),
         CheckConstraint("attempt_no > 0"),
         CheckConstraint("step_count >= 0"),
+        CheckConstraint("model_id ~ '^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$'"),
         CheckConstraint("tool_call_count >= 0"),
         CheckConstraint("jsonb_typeof(task_context) = 'object'"),
         CheckConstraint("lock_version >= 0"),
@@ -93,6 +96,7 @@ class Task(MutableRecord, TenantRecord):
     conversation_id: Mapped[UUID]
     agent_id: Mapped[UUID]
     agent_version_id: Mapped[UUID]
+    model_id: Mapped[str] = mapped_column(server_default="default")
     initiator_member_id: Mapped[UUID]
     phase: Mapped[str] = mapped_column(server_default="running")
     request_no: Mapped[int] = mapped_column(server_default="1")
@@ -146,6 +150,7 @@ class MessageRequest(MutableRecord, TenantRecord):
         CheckConstraint("status IN ('processing', 'completed', 'failed')"),
         UniqueConstraint("tenant_id", "id"),
         UniqueConstraint("tenant_id", "conversation_id", "client_message_id"),
+        Index("requests_by_input", "tenant_id", "conversation_id", "input_message_id"),
         ForeignKeyConstraint(
             ["tenant_id", "conversation_id", "task_id", "input_message_id"],
             ["messages.tenant_id", "messages.conversation_id", "messages.task_id", "messages.id"],

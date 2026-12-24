@@ -49,6 +49,8 @@ def validate_origin(base_url):
 
 
 class HttpTool(AgentTool):
+    source_kind = "http"
+
     def __init__(self, origin, spec: ToolSpec, post):
         """从配置读取服务地址、固定路径和范围映射，模型只能提供请求参数。"""
         self.name = spec.name

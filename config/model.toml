@@ -2,10 +2,10 @@
 # 填写完整 URL 和模型 ID。地址以 /responses 结尾时自动使用 Responses API。
 # 自定义网关路径可显式指定协议，选填 openai-responses 或 openai-completions。
 # api = "openai-responses"
-url = "https://api.example.com/v1/chat/completions"
-name = "your-model-id"
+url = "https://api.sudocode.chat/v1"
+name = "deepseek-v4-1-flash"
 # 在启动服务的环境中设置此变量。无需鉴权的服务可删除此项。
-api_key_env = "AGENT_MODEL_API_KEY"
+api_key_env = "sk-SeeuRbakHP9UBLlyD2llKDzqnEDCcTJVBZ5dinW0T0e9jUyg"
 temperature = 0.2
 max_tokens = 1024
 request_timeout_seconds = 15

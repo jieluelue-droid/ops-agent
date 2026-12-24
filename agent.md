@@ -7,7 +7,7 @@
 - 使用 Python 3.12、uv、FastAPI 和原生 asyncio。保留现有 Agent Core，不引入 LangGraph 或固定的业务流程图。
 - 只开发后端。把服务名、故障类型、排查规则等领域知识放在场景配置、工具或领域扩展中。
 - 通过配置接入外部模型。不要调用本机模型，不要把 API Key 写入源码、配置文件或日志。
-- 持久化使用本机 PostgreSQL 18、SQLAlchemy 异步会话和 asyncpg，不引入 SQLite。数据库基础设施已接入，当前会话和证据仍在内存中。Milvus 暂缓。接入新服务前先检查本机状态，未安装或无法确认时先告知用户。
+- 持久化使用本机 PostgreSQL 18、SQLAlchemy 异步会话和 asyncpg，不引入 SQLite。完整服务将会话、任务检查点、工具调用、证据和用量保存在 PostgreSQL，独立测试可使用内存存储。Milvus 暂缓。接入新服务前先检查本机状态，未安装或无法确认时先告知用户。
 - 每次新增数据库表或字段，都必须在同一次改动中把建表或加字段的 SQL 记录到项目根目录 [sql/](sql/) 下对应模块的脚本中。已发布的脚本保留原样，按编号追加对应模块的增量 SQL。提交前核对表、字段和脚本是否一致。
 - 结构变更同时更新 [ORM 模型](database/models/) 和 [Alembic 版本](database/migrations/versions/)，按 [建库与迁移说明](sql/README.md) 验证。业务路由使用 `request.state.database.transaction(identity)`，由认证层提供可信的 `TenantContext`。禁止以管理员或迁移账号处理业务，禁止在等待模型或工具时持有数据库事务。
 - [用户认证](auth/) 使用独立受限账号和 PostgreSQL 登录会话。全局接口使用 `CurrentUser`，空间业务通过 [CurrentSpace](tenants/access.py) 查询有效成员。服务端按路径解析不可变的 `TenantContext`，不得从请求头、请求体或模型输出取得身份。不要记录密码、登录 Cookie、邀请码或完整认证请求体。
@@ -20,7 +20,7 @@
 | 阅读顺序 | 入口 | 主要职责 |
 | --- | --- | --- |
 | 1 | [应用入口](personal.py) 和 [插件装配](plugins/profile.py) | 按 TOML 选择已注册插件，为每个新任务创建独立 Agent。 |
-| 2 | [会话路由](conversations/routes.py) | `deliver()` 检查消息编号，决定复用已有回复、恢复追问或启动新任务。 |
+| 2 | [会话路由](conversations/routes.py) | [投递](conversations/requests.py) 分配消息和执行权，[执行服务](conversations/service.py) 恢复检查点、调用内核或复用已有回复。 |
 | 3 | [Agent](agent/agent.py) | `prompt()` 启动任务，`resume()` 回答追问，`continue_run()` 重试符合条件的失败请求。 |
 | 4 | [运行内核](agent/runtime.py) 和 [循环策略](agent/loop.py) | 插件决定下一步。内核检查预算、分发模型和工具调用、处理追问和后续请求。 |
 | 5 | [模型配置](models/config.py) | 选择 Chat Completions 或 Responses 适配器。协议差异由模型层处理。 |
@@ -31,7 +31,9 @@
 
 - 每个账号拥有唯一的个人空间。旧会话地址固定到本人个人空间。私聊按用户、空间和成员三项归属，跨空间或访问他人私聊返回 404。临时停用后恢复原成员编号，退出或移除后重新加入使用新编号。
 - 消息去重同时比较正文和请求中的 `model_id`。同编号不同内容返回 HTTP 409。追问固定模型和助手版本，恢复、读取缓存及保存结果前复核授权。拒绝的结果不能进入历史，重复请求不能重做已执行的工具。
-- `ask_user` 必须单独调用。用户补充信息后沿用原任务编号、已有工具结果和剩余步数。会话及暂停任务保存在进程内存中，重启后清空。
+- `ask_user` 必须单独调用。用户补充信息后沿用原任务编号、已有工具结果和剩余步数。使用[检查点](agent/checkpoint.py) 保存可恢复的 JSON 状态，重启后重新按授权版本装配。不得序列化 Python 对象、连接、密钥或技能正文。
+- 模型、工具和用户输入的等待期必须释放数据库连接。按会话、任务顺序加锁，确认执行权后再提交结果。工具执行前持久化调用，恢复时复用已确认的结果，未确认的业务调用标为 `unknown`。新插件若依赖运行状态，需要提供成对的 `checkpoint()` 与 `restore(data)`。
+- SSE 的增量只供实时显示，`final` 才是持久化的完整回复。断线时继续任务，显式取消时回收执行权，迟到结果不得覆盖终态。聊天历史、事件和进度不得包含未公开的工具参数、协议推理项、内部错误或凭据。
 - [TaskContext](agent/context.py) 独立保存当前请求、目标、范围及来源。模型按需单独调用 `set_task_context`。受限工具用 `scope_bindings` 声明范围字段和参数的映射，执行时只认可宿主解析或用户确认的值。新任务和排队追加的请求不继承旧范围。详见 [后端说明](BACKEND.md#按需建立任务上下文)。
 - `steer()` 在下一次推理前补充要求，`follow_up()` 在当前回答完成后追加请求，`abort()` 请求取消。取消无法撤销已发生的外部操作。
 - 只注册可信的只读工具。`read_only` 是注册声明，无法限制 Python 函数实际访问的资源。工具返回的内容按数据处理。

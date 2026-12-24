@@ -9,6 +9,8 @@ import httpx
 from agent.types import Call, ModelError
 from transport.http import apost_json, send_request
 
+from .streaming import usage
+
 
 def parse_function(call_id, name, arguments):
     """把两种协议中的函数名、关联编号和 JSON 参数转换成同一种工具调用。"""
@@ -55,8 +57,8 @@ class ModelClient(ABC):
     def parse_response(self, body):
         """把模型响应转换为回答或工具调用。"""
 
-    async def adecide(self, messages, tools, timeout):
-        """在剩余时间内请求模型，统一处理网络错误和不完整的响应。"""
+    def _request(self, messages, tools, timeout):
+        """普通和流式请求使用相同的参数、工具选择和超时。"""
         payload = self.build_payload(messages, tools)
         if self.temperature is not None:
             payload["temperature"] = self.temperature
@@ -64,6 +66,16 @@ class ModelClient(ABC):
             timeout = min(timeout, self.request_timeout_seconds)
         if tools:
             payload.update(tool_choice="auto", parallel_tool_calls=self.parallel_tool_calls)
+        return payload, timeout
+
+    async def adecide(self, messages, tools, timeout):
+        """保持直接调用时返回标准决策对象的接口。"""
+        result, _ = await self.complete(messages, tools, timeout)
+        return result
+
+    async def complete(self, messages, tools, timeout):
+        """普通响应把用量与决策一同返回，避免多个会话共用可变计数。"""
+        payload, timeout = self._request(messages, tools, timeout)
         try:
             body = await send_request(self.post, self.url, payload, timeout, headers=self.headers)
         except (TimeoutError, httpx.TimeoutException) as exc:
@@ -73,6 +85,41 @@ class ModelClient(ABC):
         except ValueError as exc:
             raise ModelError("model_protocol") from exc
         try:
-            return self.parse_response(body)
+            return self.parse_response(body), usage(body)
+        except (KeyError, IndexError, TypeError, AttributeError, ValueError) as exc:
+            raise ModelError("model_protocol") from exc
+
+    async def astream(self, messages, tools, timeout):
+        """实时读取远程文字。只支持 JSON 的传输仍可一次性返回完整决策。"""
+        if self.post is not apost_json:
+            result, counts = await self.complete(messages, tools, timeout)
+            if counts:
+                yield counts
+            yield result
+            return
+        payload, timeout = self._request(messages, tools, timeout)
+        payload["stream"] = True
+        if self.include_usage:
+            payload["stream_options"] = {"include_usage": True}
+        try:
+            async with (
+                asyncio.timeout(timeout),
+                httpx.AsyncClient(follow_redirects=False, trust_env=False) as client,
+                client.stream("POST", self.url, headers=self.headers, json=payload, timeout=timeout) as response,
+            ):
+                response.raise_for_status()
+                if "text/event-stream" not in response.headers.get("content-type", "").lower():
+                    await response.aread()
+                    body = response.json()
+                    if item := usage(body):
+                        yield item
+                    yield self.parse_response(body)
+                    return
+                async for chunk in self.chunks(response):
+                    yield self.parse_response(chunk) if isinstance(chunk, dict) else chunk
+        except (TimeoutError, httpx.TimeoutException) as exc:
+            raise ModelError("model_timeout") from exc
+        except httpx.HTTPError as exc:
+            raise ModelError("model_unavailable") from exc
         except (KeyError, IndexError, TypeError, AttributeError, ValueError) as exc:
             raise ModelError("model_protocol") from exc

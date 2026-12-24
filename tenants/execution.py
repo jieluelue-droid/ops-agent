@@ -16,7 +16,7 @@ from .models import ModelMenu
 from .profiles import Bundle, Profiles
 
 _VERSIONS = text("""
-    SELECT a.code,a.name,v.id,v.version_no,v.instructions,v.plugin_options, m.role,
+    SELECT a.id AS agent_id,a.code,a.name,v.id,v.version_no,v.instructions,v.plugin_options, m.role,
            v.max_steps,v.max_seconds,v.max_tool_calls,
            coalesce(bool_and(r.status = 'active') AND count(*) FILTER (
              WHERE b.purpose='primary_model' AND r.kind='model'
@@ -49,6 +49,7 @@ class Version(AssistantInfo):
     """运行时持有的版本快照，不把插件选项发给客户端。"""
 
     id: UUID
+    agent_id: UUID | None = None
     instructions: str
     role: str
     plugin_options: dict

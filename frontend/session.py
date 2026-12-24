@@ -21,14 +21,18 @@ class Thread:
     title: str = "新对话"
     pending: dict | None = None
 
-    def send(self, api: Api, root: str, text: str, model: str) -> dict:
+    def send(self, api: Api, root: str, text: str, model: str, *, notify=None) -> dict:
         """先固定编号、正文和模型，再提交消息。只允许原样重试未知结果。"""
         if self.pending is None:
             self.pending = {"message_id": str(uuid4()), "text": text, "model_id": model}
         elif (self.pending["text"], self.pending["model_id"]) != (text, model):
             raise ApiError(409, "上一条消息的结果还未确认，请先重试。")
         try:
-            reply = api.post(f"{root}/conversations/{self.id}/messages", **self.pending)
+            path = f"{root}/conversations/{self.id}/messages"
+            if notify:
+                reply = api.post(path + "/stream", _on_event=notify, **self.pending)
+            else:
+                reply = api.post(path, **self.pending)
         except ApiError as exc:
             if 400 <= exc.status < 500 and exc.status != 408:
                 self.pending = None
@@ -43,6 +47,19 @@ class Inbox:
 
     current: str | None = None
     recent: dict[str, Thread] = field(default_factory=dict)
+
+    def sync(self, rows):
+        """以后端顺序刷新会话列表，保留重试所需的原始请求。"""
+        recent = {}
+        for row in reversed(rows):
+            cid = row["id"]
+            thread = self.recent.get(cid) or Thread(cid)
+            thread.title = row["title"] or "新对话"
+            recent[cid] = thread
+        for cid, thread in self.recent.items():
+            if thread.pending or cid == self.current:
+                recent.setdefault(cid, thread)
+        self.recent = recent
 
     def open(self, cid: str, title: str = "") -> Thread:
         """记录已成功创建或读取的会话，用首条消息作为标题。"""

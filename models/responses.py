@@ -3,6 +3,7 @@
 from agent.types import Reply, ToolCalls
 
 from .base import ModelClient, parse_function
+from .streaming import response_chunks
 
 
 def input_items(messages):
@@ -25,6 +26,9 @@ def input_items(messages):
 
 
 class ResponsesModel(ModelClient):
+    chunks = staticmethod(response_chunks)
+    include_usage = False
+
     def build_payload(self, messages, tools):
         """用 input 和平铺的函数定义构造请求，保留工具参数的可选性。"""
         payload = {"model": self.model, "input": input_items(messages), "store": False,

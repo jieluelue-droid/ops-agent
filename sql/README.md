@@ -1,6 +1,6 @@
 # PostgreSQL 建库与迁移
 
-项目使用 PostgreSQL 18。默认连接本机 `127.0.0.1:5432` 的 `ops_agent` 库，业务表位于 `agent` 模式。FastAPI 按需打开连接，启动时不执行 DDL。账号、登录、个人及企业空间、成员、邀请、助手版本、资源绑定和管理审计已入库。对话、选中的模型编号、任务及证据仍保存在进程内。
+项目使用 PostgreSQL 18。默认连接本机 `127.0.0.1:5432` 的 `ops_agent` 库，业务表位于 `agent` 模式。FastAPI 按需打开连接，启动时不执行 DDL。账号、登录、个人及企业空间、成员、邀请、助手版本、资源绑定和管理审计已入库。对话、模型选择、消息、任务状态、检查点、运行事件、工具回执和证据由完整服务按成员隔离保存。
 
 ## 已初始化的开发机
 
@@ -64,6 +64,9 @@ $env:PGCLIENTENCODING = "UTF8"
 | [009_workspaces.sql](009_workspaces.sql) | tenants 增加 tenant_type、personal_user_id，调整成员唯一索引，新建 tenant_invitations，初始化个人与企业空间 |
 | [010_membership.sql](010_membership.sql) | 邀请、加入、退出、角色调整、所有权转移与审计函数 |
 | [011_workspace_agents.sql](011_workspace_agents.sql) | 默认助手和模型入口、旧账号个人空间补齐、助手发布、授权与资源状态 |
+| [012_conversation_models.sql](012_conversation_models.sql) | conversations 和 tasks 增加 model_id，message_requests 增加输入消息定位索引 |
+
+[会话迁移 0004_conversations](../database/migrations/versions/0004_conversations.py) 复用 003 和 004 的表，旧数据使用 `default`。会话保存最近选择，任务固定实际选择，两个字段只记录公开编号。已有内存会话无法随数据库迁移补录。[回退脚本](rollback/0004_conversations.sql) 在存在非默认选择或活动任务时拒绝回退。
 
 [空间迁移 0003_workspaces](../database/migrations/versions/0003_workspaces.py) 在一个事务内执行 009 至 011。旧租户按企业保留，旧账号补齐独立个人空间。迁移前检查同一个企业是否存在多个未撤销的 owner，遇到冲突需要先明确所有权。此版本使用固定搜索路径和仅授予业务角色的管理函数，授权策略与默认角色名配套。
 

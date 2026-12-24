@@ -6,7 +6,7 @@ from time import monotonic
 from uuid import uuid4
 
 from .events import Events
-from .runtime import AgentRuntime, SYSTEM
+from .runtime import SYSTEM, AgentRuntime
 from .types import Hooks, Message, State
 
 
@@ -49,6 +49,13 @@ class Agent:
         if not self.state or self.state.phase != "waiting_input":
             raise RuntimeError("No pending question")
         return await self._run(text)
+
+    async def recover(self) -> State:
+        """从已校验的运行中检查点继续，避免再次写入用户输入。"""
+        self._idle()
+        if self.state is None or self.state.phase != "running" or not self.runtime.recovery:
+            raise RuntimeError("没有可恢复的运行状态")
+        return await self._run(None)
 
     async def continue_run(self) -> State:
         """在原插件状态上重试模型请求，不能重置预算或绕过范围检查。"""

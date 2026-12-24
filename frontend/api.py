@@ -1,5 +1,6 @@
 """每个 Streamlit 登录会话独占一个客户端，所有权限仍由 FastAPI 校验。"""
 
+import json
 import os
 from typing import Any
 
@@ -51,9 +52,35 @@ class Api:
 
     def post(self, path: str, **fields: Any) -> Any:
         """提交表单或对话，消息请求为模型和工具留出处理时间。"""
-        if path.endswith("/messages"):
+        if path.endswith("/messages/stream"):
+            return self._stream(path, fields.pop("_on_event"), fields)
+        if path.endswith(("/messages", "/resume")):
             return self.request("POST", path, json=fields, timeout=httpx.Timeout(120, connect=3))
         return self.request("POST", path, json=fields)
+
+    def _stream(self, path, notify, fields):
+        """逐帧显示服务器进度，只有完整的 final 帧才确认发送成功。"""
+        try:
+            with self.client.stream("POST", path, json=fields, timeout=httpx.Timeout(30, connect=3)) as response:
+                if not response.is_success:
+                    response.read()
+                    return self._parse(response)
+                event = ""
+                for line in response.iter_lines():
+                    if line.startswith(":"):
+                        notify("keepalive", {})
+                    elif line.startswith("event:"):
+                        event = line[6:].strip()
+                    elif line.startswith("data:"):
+                        data = json.loads(line[5:])
+                        if event == "final":
+                            return data
+                        if event == "error":
+                            raise ApiError(data["status"], data["detail"])
+                        notify(event, data)
+        except (httpx.HTTPError, ValueError):
+            raise ApiError(0, "连接中断，可重试原消息获取结果。") from None
+        raise ApiError(0, "回复尚未完成，可重试原消息获取结果。")
 
     def request(self, method: str, path: str, **options: Any) -> Any:
         """处理空响应、登录失效、服务异常和网络错误，不回显原始请求。"""
@@ -64,6 +91,11 @@ class Api:
         except httpx.HTTPError:
             raise ApiError(0, "无法连接后端，请检查 FastAPI 是否已启动。") from None
 
+        return self._parse(response)
+
+    @staticmethod
+    def _parse(response):
+        """统一处理常规 JSON 响应和建立事件流之前的错误。"""
         if response.status_code == 204:
             return None
         try:

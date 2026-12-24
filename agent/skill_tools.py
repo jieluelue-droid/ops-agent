@@ -60,6 +60,28 @@ class SkillTools:
             return '{"status":"ok"}'
         return content
 
+    async def restore(self, history: list[Message], indexes: list[int]):
+        """按原顺序从已授权目录重新加载成功的技能调用，快照只保存回执位置。"""
+        calls = {}
+        targets = set(indexes)
+        for position, message in enumerate(history):
+            if "tool_calls" in message:
+                calls = {item["id"]: item["function"] for item in message["tool_calls"]}
+            if position not in targets:
+                continue
+            call_id = message["tool_call_id"]
+            spec = calls[call_id]
+            call = Call(call_id, spec["name"], json.loads(spec["arguments"]))
+            if call.name not in self:
+                raise ValueError("技能已不可用")
+            result = await self.registry.aexecute_call(call, 5, None)
+            result, _ = await self.confirm(call, result)
+            if result["status"] != "ok":
+                raise ValueError("技能恢复失败")
+            self.receipt(call.name, result, position)
+        if set(self.outputs) != targets:
+            raise ValueError("技能位置无效")
+
     def messages(self, history: list[Message]) -> list[Message]:
         """仅在当前请求的消息副本中回填技能内容。新的请求不会复用上次的文件。"""
         messages = deepcopy(history)

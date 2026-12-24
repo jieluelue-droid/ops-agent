@@ -43,6 +43,14 @@ class ToolCalls:
             raise ValueError("expected nonempty tool calls with unique IDs")
 
 
+@dataclass(frozen=True)
+class Usage:
+    """单次模型请求的实际用量，空值表示上游没有报告。"""
+
+    input_tokens: int | None
+    output_tokens: int | None
+
+
 class ModelError(Exception):
     """模型适配器报告的可公开错误代码。"""
 
@@ -74,6 +82,8 @@ class Hooks:
     after_tool_call: Callable | None = None
     # 宿主按当前授权决定能否继续，省略时内核可独立运行。
     authorize: Callable | None = None
+    # 可靠记录与普通事件订阅分开，写入失败时停止后续操作。
+    journal: Callable | None = None
 
 
 @dataclass
