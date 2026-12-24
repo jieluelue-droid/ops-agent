@@ -1,12 +1,15 @@
-# Personal Agent 项目指南
+# 通用 Agent 项目指南
 
-本项目是供个人使用的通用智能体后端。运维排障和文档问答用于检验同一套 Agent 能否处理不同场景。开发时优先保持核心循环通用，让模型根据用户目标和工具结果选择下一步。
+本项目是面向企业生产环境开发的通用智能体后端。保持核心循环通用，让模型根据用户目标和工具结果选择下一步。默认配置只提供接入能力，业务技能和测试数据与通用代码隔离。
 
 ## 开发边界
 
 - 使用 Python 3.12、uv、FastAPI 和原生 asyncio。保留现有 Agent Core，不引入 LangGraph 或固定的业务流程图。
 - 只开发后端。把服务名、故障类型、排查规则等领域知识放在场景配置、工具或领域扩展中。
 - 通过配置接入外部模型。不要调用本机模型，不要把 API Key 写入源码、配置文件或日志。
+- 持久化使用本机 PostgreSQL 18、SQLAlchemy 异步会话和 asyncpg，不引入 SQLite。数据库基础设施已接入，当前会话和证据仍在内存中。Milvus 暂缓。接入新服务前先检查本机状态，未安装或无法确认时先告知用户。
+- 每次新增数据库表或字段，都必须在同一次改动中把建表或加字段的 SQL 记录到项目根目录 [sql/](sql/) 下对应模块的脚本中。已发布的脚本保留原样，按编号追加对应模块的增量 SQL。提交前核对表、字段和脚本是否一致。
+- 结构变更同时更新 [ORM 模型](database/models/) 和 [Alembic 版本](database/migrations/versions/)，按 [建库与迁移说明](sql/README.md) 验证。业务路由使用 `request.state.database.transaction(identity)`，由认证层提供可信的 `TenantContext`。禁止以管理员或迁移账号处理业务，禁止在等待模型或工具时持有数据库事务。
 - 跳过所有 Docker 操作。运维状态、日志、故障和文档样例由项目外独立启动的 HTTP 测试服务提供。
 - 按职责分包。新增或修改函数时，用简明的中文文档字符串说明用途，必要时解释会改变哪些状态。
 
@@ -19,7 +22,7 @@
 | 3 | [Agent](agent/agent.py) | `prompt()` 启动任务，`resume()` 回答追问，`continue_run()` 重试符合条件的失败请求。 |
 | 4 | [运行内核](agent/runtime.py) 和 [循环策略](agent/loop.py) | 插件决定下一步。内核检查预算、分发模型和工具调用、处理追问和后续请求。 |
 | 5 | [模型配置](models/config.py) | 选择 Chat Completions 或 Responses 适配器。协议差异由模型层处理。 |
-| 6 | [工具注册表](tools/registry.py) | 向模型提供工具说明，校验参数，执行注册的 Python 或 HTTP 工具并返回结果。 |
+| 6 | [工具注册表](tools/registry.py) | 合并静态工具和本次运行发现的工具，校验参数并执行 Python、HTTP 或 MCP 工具。 |
 | 7 | [任务状态](agent/types.py) 和 [事件](agent/events.py) | 保存消息、步数和轨迹，通知订阅者模型与工具的执行进度。 |
 
 ### 修改时要保留的行为
@@ -31,6 +34,8 @@
 - 只注册可信的只读工具。`read_only` 是注册声明，无法限制 Python 函数实际访问的资源。工具返回的内容按数据处理。
 - 工具结果必须与调用编号配对。并行执行时仍按原始调用顺序回填。任一工具要求串行时，整批串行执行。
 - 按 [插件接口](agent/contracts.py) 开发业务扩展，通过宿主显式注册。Loop、上下文、技能和证据插件按请求创建，追问和重试复用原实例。插件在进程内运行，只注册可信代码。
+- [Skills](BACKEND.md#按需使用-skills) 默认发现 [skills/](skills/) 下的可信技能。模型按需调用 `load_skill` 和 `read_skill_resource`。技能工具按请求注册，读取计入预算，正文不写回对话历史，也不作为业务证据。技能文件不能注册工具或扩大授权。
+- [MCP](BACKEND.md#接入-mcp-工具) 通过 `tools.mcp` 按需接入，默认禁用。只开放宿主审核的 `read_only_tools`。服务端声明不能授予工具权限。stdio 进程必须由宿主显式登记。连接按执行隔离，暂停、重试、追加请求和结束时释放旧连接。
 - [证据管理](BACKEND.md#证据管理) 默认关闭。启用 `evidence = "memory"` 后，内核按调用顺序编号，观测按实际完成时间记录采集时间。未接入业务校验的观测为 `unverified`。业务适配和校验通过 [统一接口](evidence/types.py) 接入。
 
 ## 本地运行与验证
@@ -39,8 +44,12 @@
 
 ```powershell
 uv sync --locked
+uv run alembic current
+uv run alembic check
 .\.venv\Scripts\python.exe -m uvicorn personal:create_app --factory --host 127.0.0.1 --port 8765
 ```
+
+新环境先完成数据库初始化。使用 `GET /health` 检查进程，使用 `GET /ready` 检查应用账号访问 PostgreSQL 的能力。数据库测试数据只写到独立的临时库。
 
 默认读取 [插件配置](config/agent.toml)，用 `AGENT_PROFILE` 切换配置文件。默认模型插件读取 [模型配置](config/model.toml)，填写完整请求地址和模型 ID。按 `api_key_env` 指定的环境变量名提供密钥。省略 `api` 时，路径以 `/responses` 结尾的地址使用 Responses，其余使用 Chat Completions。HTTP 工具通过 `AGENT_P0_TOOLS` 和 `AGENT_P0_TOOL_URL` 配置。详见 [后端说明](BACKEND.md#按业务选择插件)。
 
@@ -64,7 +73,7 @@ uv sync --locked
 2. **独立管理证据。** 已支持按工具配置映射、分配编号、保存观测和查询引用。后续按业务实现范围、时间窗口、完整性等校验规则。
 3. **校验完成条件。** 结束前检查结论引用的证据是否属于本次任务、同一实例和故障窗口。允许给出证据不足或证据冲突的结论。普通聊天和简单计算使用轻量规则。
 4. **控制重复和失败。** 默认每个任务最多 8 步，每次启动或恢复有 20 秒处理时间，工具总数默认按步数上限乘 16 计算，可单独配置。后续评估重复识别、错误恢复与并发控制。
-5. **接入领域扩展。** 当前支持显式加载可信的 Markdown 技能说明和注册自定义技能插件。技能发现、按需加载以及 MCP 接入留待后续开发。
+5. **接入领域扩展。** 已提供按需加载技能、固定 Markdown 注入、MCP 工具发现和调用。具体业务规则、技能和服务由宿主按场景单独配置。
 
 ## 提交前检查
 

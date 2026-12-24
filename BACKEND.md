@@ -1,8 +1,14 @@
-# 个人 Agent 后端
+# 通用 Agent 后端
 
 ## 启动与配置
 
-个人 Agent 启动时先读取 [插件配置](config/agent.toml)，默认的 `configured` 模型插件继续读取 [模型配置](config/model.toml)。将 `url` 改为模型服务的完整请求地址，`name` 改为提供方指定的模型 ID。修改后重启 Agent。已有 Chat Completions 配置可以继续使用。
+启动时先读取 [插件配置](config/agent.toml)，默认的 `configured` 模型插件继续读取 [模型配置](config/model.toml)。将 `url` 改为模型服务的完整请求地址，`name` 改为提供方指定的模型 ID。修改后重启 Agent。已有 Chat Completions 配置可以继续使用。
+
+首次运行或更新依赖后，在项目根目录执行 `uv sync --locked`。默认不附带业务技能，MCP 需要显式配置。当前会话和证据留在进程内，重启后清空。Milvus 暂缓。
+
+数据库使用 PostgreSQL 18、SQLAlchemy 2.x 和 asyncpg。新环境按 [建库与迁移说明](sql/README.md) 完成首次初始化。已有项目库执行 `uv run alembic upgrade head` 即可应用新增版本。FastAPI 生命周期管理连接池，启动时不自动建表。默认连接地址、账号和超时见 [数据库配置](config/database.toml)。密码从环境或 PostgreSQL 密码文件读取。
+
+应用通过 `request.state.database.transaction(identity)` 开启短事务。认证层需先提供包含用户、企业和成员 ID 的 [TenantContext](database/tenant.py)。现有会话 Cookie 仍只识别内存里的会话创建者，不能当作企业成员凭据。
 
 | 模型配置项 | 用途 |
 |---|---|
@@ -36,7 +42,7 @@ request_timeout_seconds = 15
 
 ## 按业务选择插件
 
-默认配置保留现有工具循环和结构化任务上下文。可为不同助手各写一份 TOML，使用 `create_app(profile_path=...)` 或环境变量 `AGENT_PROFILE` 切换。显式路径优先。TOML 中插件参数的相对路径按这份配置所在目录解析。未指定的字段使用默认值。
+项目自带的配置启用了工具循环、结构化任务上下文和[目录技能](#按需使用-skills)。可为不同助手各写一份 TOML，使用 `create_app(profile_path=...)` 或环境变量 `AGENT_PROFILE` 切换。显式路径优先。TOML 中插件参数的相对路径按这份配置所在目录解析。独立配置省略 `skills` 时不启用任何技能。
 
 例如在 `config/chat.local.toml` 中配置纯问答。
 
@@ -61,8 +67,8 @@ $env:AGENT_PROFILE = "config/chat.local.toml"
 | `loop` | `react` 允许多轮工具调用。`single_turn` 只请求文本回答，意外的工具调用会被拒绝。 |
 | `context` | `structured` 提供 `set_task_context`。`transcript` 仅提供消息记录，不开放该工具。受限参数始终由内核检查，后者需要宿主通过 `scope_resolver` 提供可信范围。 |
 | `model` | `configured` 复用原有模型配置。通过 `[plugins."model.configured"]` 下的 `path` 可为当前助手指定单独的模型文件。 |
-| `tools` | 默认 `["http", "python"]`。HTTP 工具使用原有环境变量或配置段中的 `path` 和 `base_url`。Python 工具由宿主通过 `local_tools` 传入。空列表禁用业务工具，`react` 的内置控制工具仍可用。 |
-| `skills` | 默认空列表。启用 `["markdown"]` 时在 `[plugins."skills.markdown"]` 中设置 `path`。每个新问题读取一次指定文件，作为系统说明随模型请求发送。仅支持显式指定的可信文本，不执行文件中的代码。 |
+| `tools` | 默认 `["http", "python"]`。HTTP 工具使用原有环境变量或配置段中的 `path` 和 `base_url`。Python 工具由宿主通过 `local_tools` 传入。添加 `"mcp"` 后按[服务配置](#接入-mcp-工具)发现工具。空列表禁用业务工具，`react` 的内置控制工具仍可用。 |
+| `skills` | `directory` 发现并按需加载技能。原有 `markdown` 仍支持通过 `[plugins."skills.markdown"]` 的 `path` 固定注入可信文本。两种方式可同时启用。 |
 | `evidence` | 默认省略。选择 `memory` 后按调用顺序登记观测，也可以注册自定义插件。见 [证据管理](#证据管理)。 |
 | `max_tool_calls` | 默认 `max_steps × 16`，包含内部控制调用、被拒绝和失败的调用。整批超限时不执行该批。 |
 
@@ -110,14 +116,142 @@ instruction = "用两句话列出需要核实的事项。"
 |---|---|
 | `loop.*` | `next_step(turn)` 返回 `ModelRequest`、`Call`、`ToolCalls` 或 `Reply`。中间文字用 `intermediate=True` 保留在本任务消息中。 |
 | `context.*` | 声明布尔属性 `structured`，通过 `prepare(turn)` 返回模型可见的消息列表，确保工具请求与结果配对。 |
-| `skills.*` | `instructions(turn)` 返回本轮说明或空字符串。 |
+| `skills.*` | `instructions(turn)` 返回本轮说明或空字符串。需要按需读取时，可额外实现 `ToolSkillPlugin` 的两个方法，见[按需使用 Skills](#按需使用-skills)。 |
 | `evidence.*` | `process(call, result, task_context)` 接收已通过执行检查的结果副本。返回 `EvidenceBatch` 由内核登记，直接返回工具结果字典则原样处理。异常会返回 `evidence_error`。 |
 | `model.*` | 实现 `decide(messages, tools, timeout)` 或 `adecide(...)`，使用与内置适配器相同的消息与决策格式。 |
-| `tools.*` | 工厂返回一组 `AgentTool` 实例，统一经过工具注册、只读过滤、参数和范围检查。 |
+| `tools.*` | 工厂返回一组 `AgentTool` 实例或实现 `SessionToolProvider` 的对象。后者的 `open_tools()` 返回异步上下文管理器，进入时提供本次执行的工具，退出时释放连接。 |
 
-Loop、上下文、技能、证据插件按请求创建。`resume`、`steer` 和模型重试沿用当前实例，新的 `prompt` 和排队的 `follow_up` 重新创建。`turn` 包含任务编号、步数、消息、任务上下文和证据引用的副本。模型和工具在应用启动时创建并共享，请勿在其中保存某个用户的任务状态。
+Loop、上下文、技能、证据插件按请求创建。`resume`、`steer` 和模型重试沿用当前实例，新的 `prompt` 和排队的 `follow_up` 重新创建。`turn` 包含任务编号、步数、消息、任务上下文和证据引用的副本。模型、静态工具和工具提供方在应用启动时创建并共享，请勿在其中保存某个用户的任务状态。动态工具与连接按执行隔离。
 
 插件运行于同一 Python 进程，只加载可信实现。内核约束通过其接口发起的模型和工具调用，无法隔离插件自己发起的系统访问。取消和超时可结束等待，无法强制终止已经运行的同步线程。独立 Python 调用可使用 `Agent(**load_profile("config/agent.toml"))`，其中 `load_profile` 从 `plugins` 导入。
+
+## 按需使用 Skills
+
+默认扫描[技能目录](skills/)，初始不包含任何业务技能。没有可用技能时，不向模型发送技能清单或技能读取工具。Skill 提供做事方法，查询外部数据需要单独注册已审核的工具。
+
+### 新增和选择技能
+
+1. 在已配置的根目录下创建一个子目录，例如 `skills/my-skill/`。按下面的模板编写 UTF-8 编码的 `SKILL.md`，替换名称、简介和正文。
+
+   ```markdown
+   ---
+   name: my-skill
+   description: 写明适用的用户意图和触发条件。
+   ---
+
+   写明执行步骤、可用资料的相对路径、输出要求和信息不足时的处理方式。
+   ```
+
+2. 如需模板，在同一技能目录下创建 `assets/template.md`，并在正文中写明相对路径。参考资料可以放在 `references/`。注意不要把凭据、私人文档或不可信文件放入这些目录，技能内容会发送给配置的模型。
+3. 新任务会重新扫描目录。若 TOML 指定了 `include`，请将新名称加入清单并重启应用。以下配置只启用 `my-skill`。
+
+   ```toml
+   [agent]
+   skills = ["directory"]
+
+   [plugins."skills.directory"]
+   roots = ["../skills"]
+   include = ["my-skill"]
+   ```
+
+`roots` 支持多个可信目录，只扫描每个目录下的 `<技能名>/SKILL.md`。省略 `include` 可发现全部技能，设置为 `[]` 则不公开任何技能。完全关闭时将 `[agent]` 下的 `skills` 改为 `[]`，同时移除该插件的配置段。
+
+文件头中的 `name` 必须与目录名一致，长度为 1 至 64 个字符，只用小写英文字母、数字和分隔词语的单个短横线。`description` 必填，最多 1024 个字符，可使用 YAML 多行字符串。文件头最多 16 KiB。其他元数据不授予任何工具权限。格式错误的技能会被跳过并在本地记录警告。配置的目录不存在、指定技能缺失、重名或与已注册的工具冲突时，任务以 `plugin_init` 结束。
+
+### 模型如何加载和使用
+
+| 阶段 | 模型看到的内容 |
+|---|---|
+| 发现 | 初次推理只提供技能名称、简介和读取工具。没有可用技能或该轮禁止调用工具时，不展示目录。 |
+| 加载 | `load_skill({"name":"my-skill"})` 返回 `data.instructions`。模型据此决定是否查资料、追问或调用业务工具。 |
+| 读取资料 | 激活后可调用 `read_skill_resource({"name":"my-skill","path":"assets/template.md"})`，正文在 `data.content` 中。重复读取同一项只返回 `already_loaded` 标记，原文保留在当前请求的上下文中。 |
+| 结束和恢复 | 追问与重试沿用已读取的内容。新问题和排队的追加请求重新选择技能。宿主的历史记录只保留加载回执，模型最终回答中主动引用的文字仍会进入会话。 |
+
+技能正文和每份资料各限 64 KiB。路径使用 `/`，仅允许技能内 `references/` 和 `assets/` 下的 UTF-8 文本，扩展名为 `.md`、`.txt`、`.json`、`.csv`、`.yaml`、`.yml` 或 `.toml`。禁止路径穿越、链接跳转、隐藏文件和执行脚本。未知技能返回 `skill_not_found`，尚未激活时读取资料返回 `skill_not_loaded`。越界、缺失和超限分别返回 `skill_resource_denied`、`skill_resource_unavailable` 和 `skill_too_large`。
+
+技能工具受调用预算、超时和工具回调约束，含技能读取的批次按调用顺序执行。技能内容不会进入证据库，也不会确认业务范围。仅需固定提示词时，原有 `skills.markdown` 仍可在 `single_turn` 等纯文本模式下使用。
+
+自定义按需技能可实现 [ToolSkillPlugin](agent/contracts.py)。`skill_tools()` 返回本次请求专用的只读 `AgentTool`，`on_skill_result(call, data)` 在宿主后置回调接受结果后更新状态，可返回公开技能名写入轨迹。需要范围授权或生成证据的查询应通过 `tools.*` 注册。
+
+## 接入 MCP 工具
+
+[MCP 插件](plugins/mcp/) 使用官方 Python SDK，支持 Streamable HTTP 与 stdio。当前开放工具发现和调用。服务端提示词、资源和脚本不自动加载。业务 Skill 与 MCP 独立配置，可以单独启用，也可以组合使用。
+
+### 通过 HTTP 接入
+
+在 [config/agent.toml](config/agent.toml) 已有的 `[agent]` 中将 `"mcp"` 加入 `tools`，在文件末尾添加服务段。下面是一份可单独保存到 `config/agent.local.toml` 的模板。替换示例地址、工具名和环境变量名后，用 `AGENT_PROFILE` 选择该文件并重启服务。
+
+```toml
+[agent]
+tools = ["http", "python", "mcp"]
+skills = ["directory"]
+
+[plugins."skills.directory"]
+roots = ["../skills"]
+
+[plugins."tools.mcp".servers.sample]
+transport = "streamable_http"
+url = "https://mcp.example.com/mcp"
+read_only_tools = ["lookup"]
+token_env = "AGENT_MCP_SAMPLE_TOKEN"
+timeout_seconds = 10
+execution_mode = "sequential"
+# 若 lookup 接收字符串参数 project_id，可绑定到已确认的 project 范围
+# scope_bindings = { lookup = { project = "project_id" } }
+```
+
+- 每个服务有独立名称。继续添加 `[plugins."tools.mcp".servers.another]` 等配置段即可接入多个服务。服务名使用 1 至 48 个英文字母、数字、短横线或下划线。
+- `url` 填写完整 MCP 端点。远程服务使用 HTTPS，本机回环地址也支持 HTTP。不要把凭据、查询参数或片段放在 URL 中。无需 Bearer 鉴权时省略 `token_env`，否则从指定的进程环境变量读取令牌。
+- `read_only_tools` 必填，填写经审核的远端工具原名。未列出的工具不对模型开放。服务端明确声明工具可写或有破坏性时拒绝接入。没有声明时依赖宿主审核。请使用只读服务账号，服务本身仍须独立校验权限。
+- 模型看到的名称为 `mcp_<服务名>__<工具名>`，工具原名中的点替换为下划线。例如 `sample` 服务的 `lookup` 对应 `mcp_sample__lookup`。公开名称最多 64 个字符，重名会被拒绝。向 MCP 发请求时仍使用原名。证据配置和执行轨迹使用公开名。
+- `execution_mode` 默认串行。服务支持并行时设为 `parallel`，并在模型配置中开启 `parallel_tool_calls`。同批有串行工具时仍按顺序执行。
+
+### 通过 stdio 接入
+
+在宿主代码中登记可信进程。下面示例假设宿主已准备可通过标准输入输出通信的 `server.py`，路径需要替换。配置和技能只能选择登记过的名称，不能自行设置命令、参数或工作目录。
+
+```python
+import sys
+from mcp import StdioServerParameters
+from personal import create_app
+
+app = create_app(
+    profile_path="config/stdio.local.toml",
+    mcp_stdio={"local": StdioServerParameters(
+        command=sys.executable, args=["C:/trusted/mcp/server.py"],
+    )},
+)
+```
+
+对应的 `config/stdio.local.toml` 如下。
+
+```toml
+[agent]
+tools = ["mcp"]
+
+[plugins."tools.mcp".servers.local]
+transport = "stdio"
+read_only_tools = ["lookup"]
+```
+
+直接使用 Python 时可以向 `load_profile(..., mcp_stdio=...)` 传入相同的登记表。stdio 进程拥有宿主赋予的系统权限，请使用受控的运行账号和可信可执行文件。
+
+### 验证与错误处理
+
+从 [Swagger](http://127.0.0.1:8765/docs) 新建会话并发送请求。查看回复的 `trace`。技能加载成功时包含 `tool="load_skill"`、`skill` 和 `status="ok"`。外部工具成功时包含对应的 `mcp_...` 工具名。模型可能直接回答，未出现对应轨迹表示本次没有执行该工具。
+
+首次需要工具时才握手并分页发现，纯文本的 `single_turn` 不连接 MCP。服务通过 `/health` 检查只表明 Agent 进程可用。同次执行的多轮工具调用复用连接。暂停、失败、取消和执行结束时释放连接，恢复、模型重试、追加问题和其他会话会重新连接。连接和调用受任务剩余时间约束，单个服务的发现和单次调用各自还受 `timeout_seconds` 限制。
+
+任务结果确定后，所有 MCP 服务同时清理连接。HTTP 关闭通知额外等待最多 0.5 秒，超时后取消等待。stdio 子进程由 SDK 回收。连接关闭无法撤销已发出的请求。
+
+| 情况 | 处理方式 |
+|---|---|
+| 配置无效、没有明确授权、令牌缺失或 stdio 未登记 | 加载配置失败，不启动连接。 |
+| 建连、初始化、分页发现失败，授权项缺失、重名或参数定义无效 | 本次执行返回 `tool_provider_error`，不使用残缺的工具集合。 |
+| 工具调用出错 | 向模型返回 `mcp_tool_error`、`tool_service_error` 或 `tool_timeout`，不转发服务内部异常。 |
+| 工具调用成功 | 优先取 `structuredContent`，否则合并纯文本块。模型接收的 `data` 序列化后最多 64 KiB。超限返回 `tool_result_too_large`，无法解析的内容返回 `tool_protocol`。 |
+
+MCP 调用经过与 Python、HTTP 工具相同的预算、参数、范围、回调和证据处理。配置与技能均不能替模型确认任务范围。连接中断时不会自动重放已发送的工具调用。
 
 ## 证据管理
 
@@ -295,8 +429,12 @@ Python 工具使用 `@tool(scope_bindings={"environment": "env"})`，类工具�
 | `personal.py` | FastAPI 应用入口，加载配置并组装各模块。 |
 | `agent/` | 原生 Python 运行内核、内置循环策略、任务状态、消息队列和事件。 |
 | `plugins/` | 注册插件、加载 TOML 配置并装配内置插件和业务扩展。 |
+| `plugins/skills/`、`skills/` | 前者发现、加载可信技能，后者为默认的技能接入目录。 |
+| `plugins/mcp/` | 校验服务配置、隔离连接、发现经授权的只读工具并适配调用结果。 |
 | `evidence/` | 工具观测映射、校验接口、任务内证据登记和查询。 |
 | `conversations/` | 会话 API、Cookie 校验和内存存储。 |
+| `database/` | PostgreSQL 配置、异步连接池、事务、租户身份检查、ORM 映射和 Alembic 迁移。 |
+| `sql/` | 每个模块的建表或增量脚本、授权策略及回退脚本。 |
 | `models/` | 模型配置、Chat Completions 和 Responses 协议适配。 |
 | `tools/` | Python 函数与类工具、HTTP 工具、统一注册和 JSON Schema 校验。 |
 | `transport/` | 模型和工具共用的 HTTP 请求与超时处理。 |
@@ -341,7 +479,8 @@ async def run(model, tools, text):
 
 | 接口 | 用途 |
 |---|---|
-| GET `/health` | 查看服务状态。 |
+| GET `/health` | 仅探测服务进程。 |
+| GET `/ready` | 验证数据库连接、应用角色、租户表的强制行级安全和迁移版本。成功返回 200，否则返回 503。 |
 | POST `/conversations` | 创建会话，保留响应中的会话 cookie。 |
 | POST `/conversations/{cid}/messages` | 用 `message_id` 和 `text` 发消息。同编号同内容重发时返回已记录的回复。 |
 | GET `/conversations/{cid}` | 查询当前会话的对话历史。 |

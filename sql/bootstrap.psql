@@ -1,0 +1,33 @@
+-- 由本机 PostgreSQL 管理员使用 psql 在 postgres 维护库执行一次。
+-- 先检查同名对象，防止意外接管已有项目。两次 \password 均由 psql 安全提示输入。
+\set ON_ERROR_STOP on
+DO $bootstrap$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_database WHERE datname = 'ops_agent')
+       OR EXISTS (SELECT 1 FROM pg_roles WHERE rolname IN ('ops_agent_app', 'ops_agent_migrator'))
+    THEN
+        RAISE EXCEPTION 'ops_agent database or roles already exist; nothing changed';
+    END IF;
+END
+$bootstrap$;
+
+BEGIN;
+CREATE ROLE ops_agent_migrator LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+CREATE ROLE ops_agent_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+SET LOCAL password_encryption = 'scram-sha-256';
+\password ops_agent_migrator
+\password ops_agent_app
+COMMIT;
+
+-- CREATE DATABASE 必须单独执行。数据库仍归管理员，迁移账号只管理 agent 模式。
+CREATE DATABASE ops_agent WITH TEMPLATE template0 ENCODING 'UTF8';
+REVOKE ALL ON DATABASE ops_agent FROM PUBLIC;
+GRANT CONNECT ON DATABASE ops_agent TO ops_agent_migrator, ops_agent_app;
+\connect ops_agent
+
+BEGIN;
+REVOKE ALL ON SCHEMA public FROM PUBLIC;
+CREATE SCHEMA agent AUTHORIZATION ops_agent_migrator;
+ALTER ROLE ops_agent_migrator IN DATABASE ops_agent SET search_path = agent;
+ALTER ROLE ops_agent_app IN DATABASE ops_agent SET search_path = agent;
+COMMIT;

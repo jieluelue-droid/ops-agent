@@ -1,0 +1,16 @@
+# 仅保存非敏感设置。应用和迁移分别使用 AGENT_DB_PASSWORD 和
+# AGENT_DB_MIGRATION_PASSWORD，未设置时由驱动读取本机 PostgreSQL 密码文件。
+host = "127.0.0.1"
+port = 5432
+name = "ops_agent"
+user = "ops_agent_app"
+migration_user = "ops_agent_migrator"
+ssl = "prefer"
+
+# 每个 FastAPI 工作进程各有一个连接池，最多同时使用 pool_size + max_overflow 个连接。
+pool_size = 5
+max_overflow = 5
+pool_timeout = 5
+pool_recycle = 1800
+connect_timeout = 5
+command_timeout = 15

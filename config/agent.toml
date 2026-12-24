@@ -1,10 +1,10 @@
-# 选择宿主已注册的插件。修改后重启应用，默认行为与原有配置一致。
+# 选择宿主已注册的插件。修改 TOML 后重启应用。
 [agent]
 loop = "react"                # react 或 single_turn
 context = "structured"        # structured 或 transcript
 model = "configured"          # 沿用 config/model.toml 和 AGENT_P0_MODEL_CONFIG
-tools = ["http", "python"]    # 可设为 [] 关闭全部业务工具
-skills = []                   # 设为 ["markdown"] 时同时配置下方文件
+tools = ["http", "python"]    # 添加 "mcp" 并配置下方服务后启用。[] 关闭全部业务工具
+skills = ["directory"]        # 关闭时改为 []，并注释下方 skills.directory 配置段
 max_steps = 8
 max_seconds = 20
 # max_tool_calls = 128        # 默认按 max_steps × 16 计算
@@ -14,9 +14,24 @@ max_seconds = 20
 # mode = "optional"           # required 要求入选的每次成功调用至少产生一条观测
 # 不指定 tools 时采集全部成功的业务调用。按工具映射字段见 BACKEND.md。
 
+[plugins."skills.directory"]
+roots = ["../skills"]         # 仅配置可信目录，按当前 TOML 的路径解析
+# include = ["my-skill"]      # 可选。省略时发现所有直接子目录中的 SKILL.md
+
+# 如需固定注入说明，可将 skills 设为 ["directory", "markdown"] 并启用下方配置
 # [plugins."skills.markdown"]
-# path = "../skills/guide/SKILL.md"
+# path = "guide.md"
 
 # [plugins."tools.http"]
 # path = "tools.json"
 # base_url = "http://127.0.0.1:8766"
+
+# 只连接已审核的 MCP 服务。将 sample、地址和只读工具名替换为实际值。
+# [plugins."tools.mcp".servers.sample]
+# transport = "streamable_http"
+# url = "https://mcp.example.com/mcp"
+# read_only_tools = ["lookup"]
+# token_env = "AGENT_MCP_SAMPLE_TOKEN"  # 可选，仅填写保存令牌的环境变量名
+# timeout_seconds = 10
+# execution_mode = "sequential"
+# scope_bindings = { lookup = { project = "project_id" } }
